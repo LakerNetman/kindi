@@ -623,6 +623,19 @@ class Engine(object):
             return _p(fl[off:off + rec["rows"] * rec["ne0"]])
         sg = lambda w: keep(np.fromfile(os.path.join(pack, "signs_%d.f32" % w), dtype=F32))  # noqa: E731
         z = lambda n, t=F32: keep(np.zeros(n, dtype=t))  # noqa: E731
+        if self.ctx <= 0:
+            # ctx 0: the largest context that fits (issue #106). The weights are loaded: the K/V cache and the scores
+            # of every position may take half of the RAM that is still free, up to the model's own limit
+            from . import hostram
+            from .engine import model_ctx
+            natt = sum(1 for il in range(NL) if (il + 1) % interval == 0
+                       and (self.layers is None or il in self.layers_set))
+            per_pos = natt * 2 * NHKV * HD * 2 + NH * 4 + d["rope_dim"] * 4
+            avail = hostram.available()
+            fit = (avail - hostram.MARGIN) // 2 // per_pos // 256 * 256 if avail else 24576
+            self.ctx = int(max(1024, min(model_ctx(man), fit)))
+            log("context: %d tokens, the largest that fits half of the free RAM (%d MiB)"
+                % (self.ctx, (avail or 0) // 2 ** 20))
         Ls = (Layer * NL)()
         self.M, self.conv, self.Kc, self.Vc = [], [], [], []
         for il in range(NL):

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- `KINDI_CTX=0` (the largest context that fits) crashed the Bonsai models: the one-card engine kept a context of 0 and the prompt cache divided by it, and the plan engine stopped with "not enough GPU memory for a 1024-token context". The Bonsai engines now take the model's own limit (262,144 positions) and reduce it to what the GPU memory holds. The CPU engine gives the context half of the free RAM (#106).
+
 ## 0.9.6 (2026-12-05)
 
 ### Fixes

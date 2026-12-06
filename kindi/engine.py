@@ -48,6 +48,15 @@ VOCAB = 248320
 DEFAULT_DIMS = {"layers": 24, "width": 2048, "ffn": 6144, "heads": 8, "kv_heads": 2,
                 "groups": 16, "head_dim": 256, "rope_dim": 64, "state_size": 128, "gdn_inner": 2048,
                 "rope_base": 1e7, "full_attention_interval": 4}
+MAX_CTX = 262144                       # the Qwen3.5 family's position limit (the GGUFs say 262,144)
+
+
+def model_ctx(man):
+    """ctx 0 asks for the largest context that fits: the engines take this, the model's own limit from the pack (the
+    GGUF's context_length), and reduce it to what the memory holds"""
+    return min(int(man.get("context_length") or MAX_CTX), MAX_CTX) // 256 * 256
+
+
 EOS = (248044, 248046)
 FIRST_SPECIAL = 248044                 # Qwen3.5 vocabulary: ids 248044.. are the special / control tokens
 CU = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kindi.cu")
@@ -123,6 +132,9 @@ class Engine(object):
         man = load_json(os.path.join(pack, "kindi_pack.json"))
         if man.get("pack_format") != 1:
             raise SystemExit("kindi: pack format %r is not supported - re-run kindi convert" % man.get("pack_format"))
+        auto_ctx = self.ctx <= 0                # ctx 0: the largest context that fits (issue #106)
+        if auto_ctx:
+            self.ctx = model_ctx(man)
         self.dims = dict(DEFAULT_DIMS, **man.get("dimensions", {}))
         self.HB = int(man.get("hadamard_block", 512))          # Hadamard block of the folded inputs (2B/4B 512, 9B 4096)
         self.head_name = man.get("head", "token_embd.weight")   # the tied embedding, or a separate output.weight
@@ -226,7 +238,11 @@ class Engine(object):
             if fit < 1024:
                 raise SystemExit("kindi: not enough GPU memory for this model: %d MiB free after the weights"
                                  % (free // 2 ** 20))
-            log("context reduced from %d to %d tokens to fit %d MiB of free GPU memory" % (self.ctx, fit, free // 2 ** 20))
+            if auto_ctx:
+                log("context: %d tokens, the largest that fits %d MiB of free GPU memory" % (fit, free // 2 ** 20))
+            else:
+                log("context reduced from %d to %d tokens to fit %d MiB of free GPU memory"
+                    % (self.ctx, fit, free // 2 ** 20))
             self.ctx = fit
         self.sbuf = z(self.NH * self.ctx)
         self.apart = z(((self.ctx + 255) // 256) * self.NH * self.HD)   # attention partials: NH x HD per 256-position chunk
@@ -663,5 +679,6 @@ def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
         return Engine(pack, ctx=ctx, clusters=clusters, log=log, lora=lora)
     except cp.cuda.memory.OutOfMemoryError as e:
         free = cp.cuda.runtime.memGetInfo()
-        vramguard.check(10 ** 9, "the weights and a %d-token context (%s)" % (ctx, str(e).split(".")[0]), log=log)
+        vramguard.check(10 ** 9, "the weights and %s (%s)" % ("a %d-token context" % int(ctx) if int(ctx) > 0
+                                                              else "the largest context", str(e).split(".")[0]), log=log)
         raise SystemExit("kindi: out of GPU memory loading the model (%d MiB free): %s" % (free[0] >> 20, e))

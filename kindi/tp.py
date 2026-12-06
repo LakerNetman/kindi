@@ -27,7 +27,7 @@ import cupy as cp
 from . import hostram
 from . import layout
 from . import slots as _slots
-from .engine import Kernels, DEFAULT_DIMS, VOCAB
+from .engine import Kernels, DEFAULT_DIMS, VOCAB, model_ctx
 from .jsonio import load_json
 
 rt = cp.cuda.runtime
@@ -850,6 +850,9 @@ class TPEngine(object):
         if self.W not in (1, 2) or rt.getDeviceCount() < self.W:
             raise SystemExit("kindi: the plan engine runs on 1 or 2 cards (%d found)" % rt.getDeviceCount())
         man = self.man = load_json(os.path.join(pack, "kindi_pack.json"))
+        auto_ctx = int(ctx) <= 0                # ctx 0: the largest context that fits (issue #106)
+        if auto_ctx:
+            ctx = model_ctx(man)
         self.pack = pack
         self.dims = dict(DEFAULT_DIMS, **man.get("dimensions", {}))
         self.HB = int(man.get("hadamard_block", 512))
@@ -908,7 +911,9 @@ class TPEngine(object):
         self.ctx = int(min(int(ctx), fit))
         if self.ctx < 1024:
             raise SystemExit("kindi: not enough GPU memory for a 1024-token context")
-        if self.ctx < int(ctx):
+        if auto_ctx:
+            log("context: %d tokens, the largest that fits the GPU memory" % self.ctx)
+        elif self.ctx < int(ctx):
             log("context reduced from %d to %d tokens to fit the GPU memory" % (int(ctx), self.ctx))
         for s in self.cards:
             s.alloc_ctx(self.ctx)
