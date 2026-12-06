@@ -1,5 +1,368 @@
 # Changelog
 
+## 0.9.6 (2026-12-05)
+
+### Fixes
+
+- Qwen tool calls kept or lost newlines in argument values. Files that a tool call wrote lost their last newline, and edit texts changed, so edits failed to match and agents looped. The values now keep their newlines.
+- A reply that ran out of tokens inside a tool call returned the raw `<tool_call>` text as the answer. The server now keeps the call when every required argument is present.
+- The server logs every engine error, with the end of the traceback. A CUDA out-of-memory error went to the client with no log line.
+- Fixes out-of-memory errors when a long prompt follows a long conversation.
+- A CUDA out-of-memory error while a prompt is read now frees the kept state and reads the prompt once more. A second error returns a clear message.
+
+### Unchanged
+
+Everything else is Kindi 0.9.5.
+
+## 0.9.5 (2026-12-04)
+
+### New models
+
+- Qwen4-35B-A3B (Qwen, Apache-2.0) generates text on one card with the CPU for the experts, from the `Q4_K_M` file (32.9 GB). `kindi verify` matches 185 of 194 reference tokens. Install it with `install.sh --model qwen4`. See [docs/A3B.md](docs/A3B.md).
+
+### Speeds
+
+Same file, same context and same card for each pair of numbers. Tokens per second.
+
+- Qwen4-35B-A3B on an RTX 3060 12 GB with 40 CPU threads (20,480 context): write 57.4 (llama.cpp 50.6, with `--n-cpu-moe 22`). Read 1,165 for a 2,048-token prompt (llama.cpp 583) and 1,257 for an 8,192-token prompt (llama.cpp 672).
+- Qwen4-35B-A3B on an RTX 3090 24 GB (20,480 context): write 122.0 (llama.cpp 112.4). Read 3,777 for a 2,048-token prompt (llama.cpp 3,296) and 3,860 for an 8,192-token prompt (llama.cpp 3,678).
+
+The tests used the same `Q4_K_M` file for both engines, on cloud-based test systems.
+
+### Known limit
+
+Qwen4-35B-A3B: greedy output can differ from other engines after the first tokens on some prompts; higher-precision expert math is planned for 1.0.
+
+### Unchanged
+
+Everything else is Kindi 0.9.0: the models, cards, commands and API features of that release work as before.
+
+## 0.9.0 (2026-12-01)
+
+### New models
+
+- Qwen3.6-35B-A3B (Qwen, Apache-2.0) runs on one card with the CPU for the experts, with the standard `Qwen3.6-35B-A3B-Q4_K_M.gguf` file. The installer imports Qwen's MTP head. `kindi verify` matches 191 of 194 reference tokens, and the 3 differences are near-ties. See [docs/A3B.md](docs/A3B.md).
+- Qwen3.6-35B-A3B runs on the CPU alone (AVX2), with the experts read in place from the GGUF file and MTP drafting on the CPU. The gate matches 191 of 194 tokens.
+- Ornith-1.5-35B-A3B (ornith-ai, MIT) runs with the same engine as Qwen3.6-35B-A3B, on one card with the CPU for the experts and on the CPU alone. Its MTP block is inside the GGUF file. Install it with `install.sh --model ornith`. See [docs/A3B.md](docs/A3B.md).
+- Experimental: Qwen3.8-27B dense from the lmstudio-community Q4_K_M file runs on cards. The token gate matches 204 of 206. See [docs/QWEN27B-DENSE.md](docs/QWEN27B-DENSE.md).
+- Experimental: LoRA adapters. `kindi serve --lora name=FILE[:scale]` loads GGUF LoRA files. A request chooses one with the `adapter` field or the `MODEL+NAME` alias. An unknown name gives HTTP 400, and scale 0 gives the base output. See [docs/LORA.md](docs/LORA.md).
+- Experimental: MiniCPM5-2B (OpenBMB) and LFM3-1.7B (Liquid AI). Their token gates pass. See [docs/NEW-MODELS-0.9.md](docs/NEW-MODELS-0.9.md).
+- Inkling 2 Mini parks conversations in host memory and restores them. This is off by default.
+
+### Speed
+
+- Qwen3.6-35B-A3B on an RTX 3060 12 GB with 40 physical CPU cores (20,480 context, same file): 65.3 tokens/s written with the MTP head in fast mode, 47.7 without it (llama.cpp 44.8). It reads a 4,096-token prompt at 1,594 tokens/s (llama.cpp 333) and a 16,384-token prompt at 1,421 (llama.cpp 269).
+- Qwen3.6-35B-A3B on an Intel Core i5-8400 with no card (6 threads, same file): 12.64 tokens/s written with the MTP head, 8.92 without it (llama.cpp 7.68). It reads a 4,096-token prompt at 53.6 tokens/s (llama.cpp 47.0).
+- Bonsai 4B and 9B use the tensor cores by default on cards that have them. The output is exact. On an RTX 3080 10 GB, write speed rose from 139 to 301 tokens/s for 4B and from 105 to 207 for 9B (context of about 512 tokens).
+- Qwen3.8-Flash-Next reads a prompt of up to 8,192 tokens in one expert batch. On an RTX 3060 12 GB, a 4,601-token prompt now reads at 628 tokens/s greedy (0.8: 454) and 776 at T=0.7 (0.8: 504). The output is exact. Longer prompts read at the same speed as in 0.8.
+
+- Ornith-1.5-35B-A3B on an RTX 3060 12 GB with CPU experts (20,480 context, same file; llama.cpp ec92815 with `--n-cpu-moe 20`): 61.2 tokens/s written plain (llama.cpp 50.9), 74.4 with the MTP block in fast mode (the default; the output is not token-identical to plain) and 74.4 on the exact path. It reads a 4,096-token prompt at 1,548 tokens/s (llama.cpp 307).
+
+See [docs/SPEED.md](docs/SPEED.md) for the conditions.
+- Inkling 2 Mini drafts with its DSpark head on the GPU and decodes with CUDA graphs on one card. Drafting covers greedy requests only and needs `dspark-Inkling-2-Mini-Q8_0.gguf` beside the model (or `KINDI_INKLING_DRAFT`). On an RTX 3080 10 GB (IQ2_M, 12,288 context, greedy), code writes at 56.3 tokens/s with drafting, 41.9 with graphs only and 36.3 in 0.8.
+
+### Server and API
+
+- The server answers the OpenAI Responses API at `/v1/responses`.
+- Structured output: `response_format` accepts `json_schema` and `json_object`. A grammar engine with Kindi's own JSON grammar enforces them.
+- Chat sessions over HTTP (`/sessions`) and `kindi chat --resume`. `kindi chat` now records sessions by default. It saves each session as one JSON file in `~/.kindi/state/sessions/` (the `state_dir` setting). Use `kindi chat --no-record` to turn it off.
+- `kindi caps` reports CPU and GPU capabilities. `kindi io` probes the memory tiers.
+- BF16 and FP8 codecs, an Ollama GGUF linker and a stock-parity gate.
+- `docs/CONFIGURATION-REFERENCE.md` comes from the code.
+
+### Usability
+
+- The cuda container image runs Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5 and the Qwen3.8-27B dense model on Pascal and newer cards with a CUDA 12 driver (525 or newer). These models use a second Python with PyTorch and NVRTC 12.4 in the image. The other models keep the CUDA 10.2 path, which also runs on 470 drivers and Kepler cards. The image is larger: about 3.9 GB compressed (0.8: about 0.8 GB).
+- `kindi plan FILE` tells what a GGUF file is before it is downloaded or converted. It reads only the header and the
+  tensor table, from a local file or from Hugging Face (`kindi plan ORG/REPO/FILE.gguf`, HTTP range requests). It
+  prints the model-family fingerprint (architecture, layer pattern, heads, RoPE, experts, tensor shapes and quant
+  types, tokenizer, chat template, MTP and mmproj), the differences from the family's release file, the kernel
+  coverage of the family's engine on the card and the CPU, the llama.cpp reference and `kindi verify` status, the
+  acceleration level, and the cards that passed the family's gates. `kindi plan --model ...` still places models on
+  the cards.
+- `kindi convert` stops with the list of tensor types that have no kernel, instead of failing later.
+- `kindi verify` keeps its result per file (sha256) in `~/.kindi/verified.json` (`KINDI_VERIFY_CACHE`). On the
+  Qwen3.6 / Ornith / Flash-Next / Qwen3.8-27B engine, `kindi serve` runs a file without a llama.cpp reference that
+  has not passed `kindi verify` here on the exact path (`KINDI_FAST=0`) unless `KINDI_FAST` is set, and turns MTP
+  drafting off when only the MTP block has a tensor type without a kernel.
+- The CPU engine runs on CPUs without AVX, AVX2 or F16C (issue #88). The tokens are the same on every tier.
+- When another program holds the card memory, Kindi stops with a message that names the program.
+- CARDS.md has rows for the K80, M10, P400, P106 and T4 (untested). The installer and `kindi cards` show a "will it work" line for each card.
+- RAM fit report for each model ([docs/MACHINES.md](docs/MACHINES.md)).
+- Podman works as a second container runtime. New [docs/TUTORIAL.md](docs/TUTORIAL.md). The agent checklist for "cannot connect" and a note on append-only prompts are new.
+- `kindi bench` shows the CPU cores and the drafted and accepted counts beside tokens/s.
+- Native CuPy needs `cupy-cuda12x[ctk]`.
+
+### Fixes
+
+- A prompt-cache cleanup no longer blocks a request.
+- The sampler runs on the card that holds its buffers.
+- The Flash-Next self-check no longer fails on a near-tie at the first token.
+- `kindi serve` starts in the CUDA image (the 0.8.1 fix).
+- The CPU expert kernel for Q6_K down projections gave wrong results. We fixed it.
+- The drafter's window cache gave a garbled reply after a long prompt. We fixed it.
+- CPU logits no longer depend on the number of threads.
+- The exact path (`KINDI_FAST=0`) reads prompts with fp32 GEMMs, so it is slower than fast mode at prompt reads.
+- The MTP head or block is off by default on Turing cards (compute capability 7.5), because the drafts gave no gain there. `KINDI_MTP=1` turns it on.
+- Kindi now picks the newest NVRTC that the driver supports, and it tries the next one if a kernel build or load fails. Before, some hosts with several NVRTC libraries could not start Qwen3.6-35B-A3B, Ornith or Flash-Next on the card. They stopped with CUDA error 218.
+- Flash-Next and the A3B models no longer stop on hosts with about 128 GB of RAM. Kindi now makes the CPU copies of the experts only when they fit. It counts the page-locked experts and tables and keeps 16 GB free. `python -m kindi.memfit flashnext` shows the choice.
+- `kindi serve` lists a fine-tune of the Qwen3.6 or Qwen3.8 family under its own name from the GGUF file, not under the release name.
+- Inkling 2 Mini: an attention kernel read past a shared table, and the expert buffers were not cleared before the repack. We fixed both. On a second card, 8K prompts gave the same tokens on 20 of 20 runs.
+- Long chats with Qwen3.8-Flash-Next, Qwen3.6-35B-A3B and Ornith-1.5 no longer run out of card memory. On a 12 GB RTX 3060, an 11-turn chat with Qwen3.6-35B-A3B grew to 60,256 tokens without an error.
+- `/v1/messages` turns thinking off when the request has no `thinking` field or sets `{"type": "disabled"}`, as the Messages API means. `"enabled"` and `"adaptive"` turn it on. Before, a model that thinks by default (Qwen3.6-35B-A3B, Ornith-1.5) thought on every reply to Anthropic API clients.
+- Windows: one left click on the tray icon opens or closes the window once, the Server panel shows the full calibration row, `setup.ps1` finds its paths in more install layouts, and `setup.ps1 -Uninstall` without `-Dir` removes the recorded install folder.
+
+
+### Contributors
+
+Thank you to atimelessrage for #52, #54, #56, #57, #59, #60, #61, #62, #65, #73 and #74. We wrote these changes again in Kindi's code from their pull requests.
+
+## 0.8.1 (2026-11-28)
+
+- Fixes `kindi serve` failing to start in the CUDA image (issue #88).
+
+## 0.8.0 (2026-11-27)
+
+The speed settings below are on by default. Each one keeps an environment variable to turn it off.
+
+- Bonsai 2B, 4B and 9B fuse the Gated DeltaNet and attention setup kernels on one card. In 2,048-token tests, write speed rose from 56.09 to 71.91 tokens/s on the GTX 1080, from 79.52 to 82.55 on the Quadro K1200 and from 220.77 to 241.29 on an RTX 3080. The tokens and final logits matched. `KINDI_DENSE_FUSE=0` turns fusion off.
+- Qwen3.8-Flash-Next reads long prompts faster on one Ampere or newer card when its experts are page-locked. On an RTX 3060 server, a 14,064-token prompt read at 870 tokens/s, up from 361 with the 0.8 settings before this change. A 4,601-token prompt read at 454 tokens/s greedy and 504 at T=0.7, up from 345. Write speed changed by -5% to +3%. The profile stages experts early, coalesces uploads and sizes the expert batch to the free card memory. In the default fast mode it also uses fp16 prompt GEMMs, the fused prompt kernels and causal key limits. `KINDI_QXG_PROFILE=0` turns the profile off. `KINDI_FAST=0` keeps the exact prompt arithmetic.
+- DeepSeek V4.1 Flash uses a partial sort for top-p sampling. On the RTX 3060 and M4000, sampled write speed rose from 12.37 to 15.61 tokens/s at 4,284 prompt tokens and from 12.84 to 16.49 at 13,779. Read speed and the seeded answers were unchanged. `KINDI_DSV_TOPP_PARTIAL=0` uses the full sort.
+- Nemotron 3.5 Lightning batches up to 1,024 prompt tokens on cards that otherwise use 512-token chunks. The GTX 1080 read a 2,048-token prompt at 758.19 tokens/s, up from 647.21. Write speed moved from 86.77 to 85.99. The tokens matched. `KINDI_LT_ADAPT_PREFILL=0` keeps 512-token chunks.
+- Run Ternary Bonsai 2.5 27B with its PTQ1_0 GGUF. After `python -m kindi.bonsai25_mtp Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf` writes the head into the pack, Ampere and newer cards draft two tokens with it by default. On the RTX 3090, greedy write speed rose from 85-87 to 135-167 tokens/s across two documents at 512 and 4,096 prompt tokens. The tokens matched. `KINDI_SPEC=0` turns drafting off.
+- Nanbeige uses an MTP head saved in the pack as `nanbeige-mtp.npz` by default. The output is unchanged. No head is published yet. Set `mtp_head = none` to turn it off.
+- Serve and verify Qwen3.8-Flash-Next on the CPU. Prompt chunks of 16 tokens or more use fp32 matrix products and tiled attention, the per-layer embedding table warms in the background, and the thread pool synchronizes per NUMA node. MTP drafting is on for the CPU too and gives the same greedy tokens as plain decoding. On dual Xeon E5-2673 v4 CPUs (20 cores per socket, 40 threads, 8,192 context), 5,870-token prompts read at 82 to 86 tokens/s over HTTP, against 78 to 81 for ik_llama.cpp with the same GGUF file and harness. Write speed is 14.5 to 15.1 tokens/s greedy and 14.4 to 14.8 at T=0.7, against 9.5 to 10.1 and 9.8 to 10.2. `kindi verify` passes with 173 of 174 reference tokens.
+- Inkling 2 Mini avoids a host copy when all experts fit on the card. The GTX 1080 test gained 3.9 to 4.7% in greedy write speed against 0.7.2, with the same output.
+- The Flash-Next planner accepts Maxwell cards with 8 GB free. The release archive includes the Flash-Next installer and its MTP helpers. The general installer accepts a successful model verification without a speed line.
+
+- Kindi serve answers the Anthropic Messages API at `POST /v1/messages` and `/v1/messages/count_tokens`, on the same
+  chat path as `/v1/chat/completions` (text, tools, thinking, streaming, `x-api-key`). Images and documents get HTTP 400.
+- Admission limits: `queue_max` (64) waiting requests, then HTTP 429 `server_busy`; `max_body_mb` (32), then HTTP 413;
+  an optional per-client `rate_limit_per_min`. `/health` shows them.
+- `kindi bench --sample-vram` logs each card's VRAM peak during the run.
+- Turing (RTX 20, T4) tensor cores on the `KINDI_TC=1` path with `KINDI_TC_TURING=1`. Off by default.
+- The DeepSeek card calibration loads the CUDA driver through the same code as the rest of Kindi.
+- Thanks to atimelessrage for #47, #51, #63, #64 and #75. We wrote these changes again in Kindi's code from their
+  pull requests. Their #50 and #58 shipped in 0.7.2.
+
+See the [0.8 benchmarks](docs/SPEED.md) for model files, settings and baselines.
+
+## 0.7.2 (2026-11-24)
+
+Everything in 0.7.1 and 0.7.0 stays. This includes Qwen3.8-Flash-Next, AMD RDNA2 support, native Windows, several
+requests at once and card placement. Kindi 0.7.2 adds LoRA adapters for the ternary Bonsai models and two fixes from
+atimelessrage.
+
+### New
+
+- **LoRA adapters.** `kindi --lora FOLDER serve` loads a PEFT adapter and runs the model with it. The folder holds
+  `adapter_config.json` and `adapter_model.safetensors`. The tensor names can be Hugging Face Qwen3.5 names or GGUF
+  names. Kindi folds the adapter into the rotated activations once, at load. No extra rotation runs for each token.
+  Kindi stores the converted adapter in the pack, and you can name it again by its hash. An adapter on a projection
+  adds one small kernel after each adapted product. Kindi merges adapters on `ssm_alpha` and `ssm_beta` into the
+  float weights at load. They cost nothing for each token. The embeddings and the output head are not adapted.
+  - On a Quadro K1200 with the 4B and a rank-16 adapter, the adapter costs 2.15 ms for each token. The model writes
+    35.9 tokens/s. Without an adapter it writes 39.6 tokens/s.
+  - The K420 test used a random rank-32 adapter on all 12 module types. Kindi gave the same tokens as the float
+    Hugging Face and PEFT reference in 240 of 240 teacher-forced tests. The largest logit difference was 0.003.
+
+### Fixed
+
+- Kindi reads pack and cache JSON files with `kindi.jsonio.load_json`, which closes the file. On Windows, an open file
+  could block a `kindi convert` or a cache rewrite that ran at the same time. Thank you to atimelessrage (PR #50).
+- Every error from `kindi serve` and `kindi route` has the OpenAI error body (`{"error": {"message", "type", "param",
+  "code"}}`), also in streams. The 404, 405 and 422 answers of the web framework use it too. A `messages` value of the
+  wrong type gives a 400 with `param` `messages`, in place of an HTTP 500. Thank you to atimelessrage (PR #58).
+
+## 0.7.1 (2026-11-23)
+
+0.7.1 keeps everything in 0.7.0 (Qwen3.8-Flash-Next, AMD RDNA2, native Windows, several requests at once and card
+placement) and adds three changes and one model. Flash-Next now drafts for sampled requests. The CPU engines use one
+thread for each physical core. A new check finds the warp-shuffle mistakes that hung kernels on RTX 20, 30 and 40
+cards. Kindi also runs Inkling 2 Mini.
+
+### New
+
+- **Inkling 2 Mini** (Thinking Machines Lab), experimental. `kindi convert` accepts the IQ2_M GGUF (about 7.5 GiB),
+  and `kindi serve` runs it with its chat template, streaming, thinking levels, tool calls, the sampling values from
+  the GGUF and prompt reuse. All 3,072 experts fit in VRAM on an 8 GB card. The
+  server answers one request at a time for this model: a second request waits for the first. On a GTX 1080 (8 GB,
+  full VRAM) it reads a 512-token prompt at 120.9 tokens/s and writes at 19.8 tokens/s with a 2,048-token context.
+  On an RTX 3080 10 GB, a context of 32,768 tokens fits.
+- **Drafting for sampled requests in Flash-Next.** A request with temperature above 0, top-k, top-p, min-p or a
+  repeat penalty now drafts with the MTP head. Each draft is kept with the probability that plain sampling gives
+  that token, so the distribution of the output does not change. Greedy requests keep the 0.7.0 stream exactly.
+  `KINDI_FN_DRAFT_SAMPLED=0` turns it off.
+- **One CPU thread for each physical core.** Where Kindi picks CPU threads itself (the dense CPU engines, the
+  Flash-Next expert pool, the DeepSeek expert pools), it takes one logical CPU for each physical core. Environment
+  settings still override it. On a Ryzen 9 7940HS, 8 threads decode at 11.5 tokens/s and 16 threads at 10.0 to 10.8.
+
+### Fixed
+
+- Inkling 2 Mini hung on RTX 20, 30 and 40 cards (compute capability 7.0 and later) because two warp shuffles named
+  lanes that never reach them. Both shuffles now name the lanes that run.
+- `tools/check_warp_masks.py` lists every warp shuffle and barrier under a condition that changes inside a warp and
+  fails on any that is not reviewed. The release checks run it. The expert kernels now stop with a clear error when
+  a model has a shape they cannot handle, in place of a hang.
+- The native Windows package stays at 0.7.0: 0.7.1 has no new Windows build.
+- `install.sh` and `kindi cards` stop with a clear message when the NVIDIA driver and library versions differ, and
+  `install.sh` names the package when `apt-get` cannot install Docker or the NVIDIA container toolkit. It no longer
+  takes an `nvidia` runtime entry in `daemon.json` for an installed toolkit.
+
+
+## 0.7.0 (2026-11-22)
+
+0.7.0 adds Qwen3.8-Flash-Next, a 125B mixture-of-experts model that runs on one 8 GB card. It also adds AMD RDNA2
+support, native Windows with a tray monitor, several requests at once and card placement. Every number is from the
+default install. Each comparison uses the same card, model file and context.
+
+### New
+
+- **Qwen3.8-Flash-Next** (about 125B parameters, about 6B used for each token;
+  [docs/FLASHNEXT.md](docs/FLASHNEXT.md)). `install.sh --model flashnext` installs ISTA-DASLab's GSQ-RCO IQ3_S file.
+  The dense layers, the output head and the most used experts run on the card. The other experts run on the CPU from
+  host RAM, and the card's and the CPU's expert kernels give the same bits. Most experts stay in host RAM, so about
+  96 GB of RAM or more is recommended. On hosts with less than about 128 GB, set `KINDI_QXG_PLE_LOCK=0`. The server is
+  Kindi's OpenAI server with streaming, thinking, tool calls and prompt reuse. `/health` reports the experts on the
+  card and the card hit rate. The installer fetches the MTP head from Qwen's release by byte range and converts it on
+  your computer (Qwen Community License 1.0; `--no-mtp` leaves it out). `kindi verify` checks the exact path against
+  a reference run of the same file (174 of 174 tokens).
+  - Speed on one RTX 3060 12 GB with two Xeon E5-2673 v4: it writes 39.4 tokens/s (three runs, new chats). It reads
+    489 tokens/s at 4K and 465 at 16K.
+  - Three speed features are on by default. Fast mode skips the lowest-ranked CPU expert picks; `KINDI_FAST=0` gives
+    exact output, and kbench gives 62 of 65 tasks in both modes. Drafting with the MTP head can differ from plain
+    decoding at near-ties below compute capability 8.0; `KINDI_FN_DRAFT=0` gives exact output. The dense layers use
+    8-bit integer inputs; `KINDI_QXG_IDENSE=0` gives the float path (kbench: 62 of 65 against 61 of 65).
+  - Maxwell and Pascal cards work from compute capability 5.0. Where a card has no `dp4a`, the kernels use exact byte
+    products. Kindi loads a cubin for the card, with a PTX fallback. Below compute capability 7.5 the installer picks
+    a CUDA 12.x PyTorch build.
+  - A Quadro M4000 8 GB (Maxwell) as the only card, with the same CPUs, writes 13.1 tokens/s and reads 4K at 54.7.
+    llama.cpp on the same card and file writes 5.4 and reads 4K at 34.2.
+- **AMD RDNA2** (gfx1030 to gfx1036; #28). The int8 dot product uses gfx103x's signed dot4, which is exact. The HIP
+  kernels compile for gfx1030, and the plan engine runs there. On a Radeon PRO W6800 32 GB, `kindi verify` passes on
+  the Ternary Bonsai 2B, 9B and 27B. At 8,192 tokens of context the 27B reads 506 tokens/s and writes 38.8.
+  llama.cpp with the same file and q8_0 K/V reads 263 and writes 33.4.
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has all the rows.
+- **Kindi for Windows.** `kindi.exe` runs natively with its own Python, CuPy and NVRTC. It needs no WSL and no
+  `CUDA_PATH`. Kindi Monitor is a tray app with a dashboard window. It shows write and read speed, prompt progress,
+  cache hits, context, slots, card memory, utilisation, power, temperature, clocks, host RAM and CPU. It also starts,
+  stops and restarts the servers on the PC and selects the model. We tested it on Windows 11 with an RTX 3080, and
+  `kindi verify` passed on the 2B and the 27B from the package. `/health` has `slots`, `last` and the card's id.
+  Native Kindi loads `nvcuda.dll` itself (#4).
+- **More than one request at a time** (`kindi serve --slots N`, config `slots`; #22). The plan engine with the
+  tensor-core plans keeps N conversations on one card. Each has its own K/V cache, recurrent state and prompt cache.
+  One pass writes one token for every writing conversation, so they share the weight reads. Prompts are read one
+  chunk at a time between the passes. Greedy output is the same as when a conversation runs alone (checked token for
+  token on the 2B and the 27B). The default stays one request at a time.
+  - On an RTX 3080 with `--slots 8`, one pass writes 396 tokens/s in all with the 27B (one slot: 70). It writes 2,852
+    with the 2B (one slot: 481).
+  - Through the server with `--slots 8`, the 27B finishes 16 requests of 256 tokens at 134 tokens/s in all. The
+    default gives 52. One request alone runs as fast as without slots.
+  - It works on one card with `KINDI_TC=1` for now ([docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
+- **VRAM auto-split on two cards** (`KINDI_TP_SPLIT`, default `auto`). Sometimes the halves of the 27B leave less room
+  for the context on one card. Then the other card takes a larger part of the FFN and the output head, so both cards
+  keep the same room. On two RTX 3080s with 5 GB taken on one, the context grows from 75,008 to 166,656 tokens
+  (tensor cores: 66,816 to 147,968). Cards that fit the context with the halves keep them.
+- **Card inventory, placement and one front door** ([docs/INSTALL.md](docs/INSTALL.md)). `kindi cards` lists every
+  card with its compute capability, memory, free memory, PCIe link, bandwidth and driver. It says whether Kindi can
+  use the card, or why not. `kindi plan` places models on the cards and writes `~/.kindi/plan.json`, so no card is in
+  two servers. It uses the fastest card as DeepSeek's main card. It splits a model over two cards by free memory when
+  one card is too small. It puts DeepSeek's hot experts on all spare VRAM. `install.sh --place "dsv41:0+" "27b:3"`
+  and `--plan FILE` install a placement. With two or more servers, `kindi route` is one OpenAI endpoint. It sends
+  each request to the server of its `model`.
+- **DeepSeek V4.1 Flash: streamed experts** (`KINDI_DSV_EXPERTS=stream`, the installer's nvme profile). Kindi reads
+  only the routed experts of each call from the model file. It uses direct I/O with many reads in flight and a RAM
+  expert cache of fixed size. The cache pins the most used experts and prefetches the predicted experts of the next
+  two layers. The results are the same bits as the mmap mode. We have not measured speeds on NVMe drives yet
+  ([docs/DEEPSEEK.md](docs/DEEPSEEK.md#streamed-experts)).
+- **DeepSeek V4.1 Flash: edits far back in a conversation.** The engine copies the window ring to host RAM every
+  1,024 positions (about 11 MB each). A request that changes the conversation more than one prompt chunk back
+  resumes at the nearest copy. Before, it read the whole prompt again
+  ([docs/DEEPSEEK.md](docs/DEEPSEEK.md#edits-far-back-in-a-conversation)). On a 24,386-token conversation with
+  message 6 edited, the read takes 228.2 s instead of 256.1 s, and the answers are the same. The first build crashed
+  in the ring save, and we fixed it (`tools/dsv41_ring_test.cu`).
+- **`tool_choice` and `response_format`** (#38). Kindi now honours them or refuses them with a clear 400 error.
+  `required` and a named function force a tool call on Ternary Bonsai. The other engines, `json_object` and
+  `json_schema` return the 400. `KINDI_RESPONSE_FORMAT=ignore` gives the old behaviour.
+
+### Fixed
+
+- `install.sh` checks for `tmux` and prints the install commands. Before, a missing `tmux` ended it silently (#41).
+- `install.sh --model` is not case sensitive. The CPU engine offers the 4B and the 9B with RAM checks, not only the
+  2B (#45).
+- Docker no longer runs out of memory with a long context (#40). Kindi counts the container's cgroup RAM limit and the
+  parent limits. It does not count clean page cache as used. It skips a saved turn whose K/V copy does not fit in
+  host RAM. (PR #48 by atimelessrage, plus our changes.)
+- Gemma-4 gives pinned host memory back after the weight upload and when the prompt cache drops copies (#44).
+- A tokenizer pack with a missing piece fails at load with a clear error (PR #49, atimelessrage).
+- MTP mode A drafts one token by default (PR #72, atimelessrage). Hadamard-4096 packs use the exact tensor-core
+  activations by default (the `tc_hp_for` default of PR #76, atimelessrage).
+- A container started without `--gpus` ran the CPU engine without a word. It now prints a warning, and `/health` has
+  `device`. DOCKER.md has recipes for LAN access (B11), Podman and NAS.
+- Kindi Bridge says "For Kindi 0.7.0" and lists DeepSeek, Lightning and DSpark as supported. It takes a server for
+  Kindi only when `/health` or `/v1/models` says so (B9).
+- The DeepSeek server stops cleanly on SIGTERM and SIGINT. The request in progress finishes, then the exit handlers
+  run (B17).
+- A new tokenizer test covers Cyrillic, Greek, Arabic, Hebrew, Devanagari, Thai, CJK, Korean and emoji. It found no
+  fault (B13).
+- Not fixed: B1 (the web UI sends the locale `en_US`). We found no locale code in Kindi or Bridge, and we wait for the
+  reporter's request. B12 (pi did not connect) does not reproduce with the `models.json` provider. pi's built-in
+  OpenAI provider sends to api.openai.com, as DOCKER.md says.
+- A weight pack whose files change after `kindi convert` is now caught (B16). `kindi convert` records each file's size,
+  a fast hash and its sha256 in `kindi_pack.json`; every start checks the sizes, `kindi verify` and every build of the
+  5-trit cache check the sha256, and a mismatch names the file. A cache made from other weights is made again. On a
+  test host a pack's `bcodes.bin` had changed in place, and every new cache made from it gave wrong tokens with no
+  message. Packs made before 0.7.0 have no record and are used as before (`kindi convert --force` adds it).
+- The 2B on tensor-core cards with its MTP head (the installer's profile for RTX 30 cards and later) stopped at start
+  with `cuGraphAddKernelNode failed (1)` since 0.5.0: the head's fold launch missed one argument (B18). It starts and
+  passes `kindi verify` again.
+- Two cards (27B, tensor parallel) on cards with many SMs (an RTX 3080): with the 2-bit weights (`KINDI_G5=0`), the
+  output head was split into column parts that were never added, so every token was 0 and `kindi verify` failed.
+- The installer asks each NVIDIA card on its own. A card whose `nvidia-smi` query fails (exit 14, "infoROM is corrupted")
+  gets a warning and its compute capability from the card name; the other cards stay. Before, one such card made the
+  installer report no NVIDIA GPU and install for the CPU.
+- The DeepSeek installer (`tools/install_dsv41.sh`) picks the ram profile from 496 GiB of RAM, the measured need (the
+  466 GiB model in the page cache, the server's 11 GiB and 18 GiB for the system). Before, it asked for 560 GiB, so a
+  512 GB build got the nvme profile. It now prints the RAM it found and the RAM the profile needs.
+- Blocking sync is off by default with the 580 driver (CUDA 13.0) and later, where it cost 5 to 15% of the write
+  speed (#30). On an RTX 3080 with the 580 driver, the 2B writes about 11% faster. `KINDI_BLOCKING_SYNC=1` or `0`
+  still decides. The installer's tensor-core profile keeps blocking sync on, as before.
+- On native Windows, Kindi loads the CUDA driver from `nvcuda.dll` (#4). The prompt buffer of the 5-trit models is
+  sized from the card's own weights, which gives back context that 0.4.0 took (#4). Not tested on native Windows yet.
+- `kindi bench` logs the positions it measures and the ones that do not fit the context, and it measures the deepest
+  position that fits. Before, positions past the context were dropped without a word (#33).
+- `KINDI_P100_FP16_PROMPT=1` on a card whose cuBLAS cannot run the fp16 product (an RTX 3080 with CUDA 10.2) keeps
+  the normal prompt path, with one warning. Before, a long prompt gave HTTP 500.
+- Nemotron 3.5 Lightning reads `<think>`, `</think>`, `<tool_call>` and `<tool_response>` (and its closing tag) as
+  one token each, as the model was trained (B19). Before, they were split into text pieces, as llama.cpp does with this
+  GGUF. Prompts are 3 to 21 tokens shorter, and thinking replies follow the model's usual form. `KINDI_LT_ADDED_TAGS=0`
+  restores the old split.
+- A new test checks the tokenizer and the streamed text on Cyrillic, Greek, Arabic, Hebrew, Devanagari, Thai, CJK,
+  Korean and emoji. No fault was found.
+
+- **AH-Nanbeige4.3-33B on Volta (Tesla V100, sm_70)**: a prompt path of its own (#25). The prompt products run on the
+  fp16 tensor cores (mma m8n8k4) and give the int32 dots of the int8 tensor-core kernels, so the products are the same
+  bits as on sm_80 and later cards; the prompt attention also runs on the tensor cores. On one V100 32 GB the 33B reads
+  566 tokens/s at 512 tokens and 474 at 16K (before: 144 and 106), and on two cards 1,015 at 8K. `kindi verify` of the
+  33B now passes on Volta; before, one prompt differed from llama.cpp at a close margin. `KINDI_NB_VOLTA=0` gives the
+  old path ([docs/CARDS.md](docs/CARDS.md)).
+
+### Thanks
+
+- atimelessrage contributed four pull requests to 0.7.0. They add the container RAM limit (#48), the tokenizer pack
+  check (#49), one MTP draft by default (#72) and exact tensor-core activations for Hadamard-4096 packs (#76).
+- The reports and tests that shaped this release came from epscheel, JugglerMaster, vntgeai, rojecas, kidkal,
+  scuderiapk, ggeorgovassilis, Immac, exolvo, Rares14324, maximhausleiter and PlagaMedicum.
+- Thank you to the Qwen team at Alibaba Cloud for Qwen3.8-Flash-Next and its MTP head. Thank you to ISTA-DASLab for
+  the GSQ-RCO IQ3_S GGUF that Kindi runs. The README Acknowledgements name the other model sources.
+### Docs
+
+- CARDS.md: why `KINDI_TC=1` can end `kindi verify` prompt 1 early (#31). Its 8-bit activations move the logits by up
+  to 0.15, and llama.cpp's own top two at those tokens differ by 0.0064 and 0.0105, so it is a near-tie.
+  `KINDI_TC_HP=1` passes all four prompts (on an RTX 3080 it writes about 4% slower).
+- CARDS.md: the GeForce GTX 1650 SUPER, 4 GB (Turing, sm_75), a user report (PR #24).
+- CARDS.md: the Tesla V100 32 GB (Volta, sm_70), measured on one and two cards, with llama.cpp on the same cards.
+
 ## 0.6.1 (2026-11-16)
 
 ### Fixed

@@ -2050,10 +2050,18 @@ G5RAS(8)
 
 /* ---------------------------------------------------------------- q8_0 attention scores with dp4a (sm_61+) */
 
+/* RDNA2 (gfx103x) has v_dot4_i32_i8 (signed x signed) but not RDNA3's v_dot4_i32_iu8 (sudot4) */
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx1033__) || defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__)
+#define KRDNA2 1
+#else
+#define KRDNA2 0
+#endif
 /* dp4a as inline PTX: NVRTC 10.2 does not define the __dp4a intrinsic (sm_61_intrinsics are not included) */
 __device__ __forceinline__ int kdp4a(int a, int b, int c){
   /* dp4a.s32.s32: four SIGNED int8 x int8 products added to c */
-#if KHIP
+#if KHIP && KRDNA2
+  return __builtin_amdgcn_sdot4(a, b, c, false);                 /* RDNA2 (gfx103x): v_dot4_i32_i8, no clamp */
+#elif KHIP
   return __builtin_amdgcn_sudot4(true, a, true, b, c, false);    /* v_dot4_i32_iu8, both operands signed, no clamp */
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
   int d; asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c)); return d;
@@ -2231,4 +2239,305 @@ extern "C" __global__ void __launch_bounds__(256) k_g5n4(const uint4* __restrict
                                                          int R, int NG, const float* __restrict__ x){
   /* 256 threads, 4 tiles (64 rows) per warp: the measured best on the GTX 1080 */
   g5n_core<4>(W, y, R, NG, x);
+}
+
+
+/* ---------------------------------------------------------------- LoRA adapter (kindi/lora.py) */
+
+__device__ __forceinline__ float dot8h(const uint4 w, const float* u){
+  return h2f((unsigned short)(w.x & 0xffff)) * u[0] + h2f((unsigned short)(w.x >> 16)) * u[1]
+       + h2f((unsigned short)(w.y & 0xffff)) * u[2] + h2f((unsigned short)(w.y >> 16)) * u[3]
+       + h2f((unsigned short)(w.z & 0xffff)) * u[4] + h2f((unsigned short)(w.z >> 16)) * u[5]
+       + h2f((unsigned short)(w.w & 0xffff)) * u[6] + h2f((unsigned short)(w.w >> 16)) * u[7];
+}
+
+extern "C" __global__ void __launch_bounds__(1024) k_lora(
+    const float* __restrict__ x, int C, const uint4* __restrict__ A, int NR, int r,
+    const uint4* __restrict__ B, float* y0, int R0, float* y1, int R1, float* y2, int R2){
+  /* y_i += B_i (A_i x) for up to three adapted tensors with the same input x [C] (the folded activation the ternary
+     GEMV just read). A: their A' rows concatenated, [NR = n r][C] fp16; B: their B' rows (scale folded in)
+     concatenated, R0 + R1 + R2 rows of r fp16 in 32-row tiles [tile][r / 8][32 rows] of 8 halves (a warp's load
+     is 512 contiguous bytes); r a multiple of 8, C of 8, NR <= 256. x is staged in shared memory up to C = 10240
+     (the 4B's FFN product is 9216 wide; 45 KB of the 48 KB per block); wider inputs are read from global memory.
+     Phase 1 (down): x in shared memory; each rank row is split into nseg column segments, one warp per (row,
+     segment), 4 loads in flight per lane; the NR values in shared memory. Every block computes all of them (one
+     block per multiprocessor). Phase 2 (up): one thread per output row, 4 rows in flight, added to the GEMV result.
+     fp32 sums. The work is latency-bound (a few hundred KB per launch), hence the unrolling. */
+  __shared__ float xs[10240];
+  __shared__ float tp[1024];
+  __shared__ float t[256];
+  const int j = threadIdx.x, lane = j & 31, wp = j >> 5, nw = blockDim.x >> 5;
+  const int C8 = C >> 3, r8 = r >> 3;
+  const bool stage = C <= 10240;
+  if(stage) for(int c = j; c < C; c += blockDim.x) xs[c] = x[c];
+  const float* xv = stage ? (const float*)xs : x;
+  __syncthreads();
+  const int nseg = NR < nw ? nw / NR : 1;
+  const int seg = (C8 + nseg - 1) / nseg;
+  for(int task = wp; task < NR * nseg; task += nw){
+    const int k = task % NR, sg = task / NR;
+    const uint4* a = A + (long long)k * C8;
+    const int c0 = sg * seg, c1 = min(C8, c0 + seg);
+    float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f, acc3 = 0.f;
+    int c = c0 + lane;
+    for(; c + 96 < c1; c += 128){
+      const uint4 w0 = KLDG(a + c), w1 = KLDG(a + c + 32), w2 = KLDG(a + c + 64), w3 = KLDG(a + c + 96);
+      acc0 += dot8h(w0, xv + 8 * c);
+      acc1 += dot8h(w1, xv + 8 * (c + 32));
+      acc2 += dot8h(w2, xv + 8 * (c + 64));
+      acc3 += dot8h(w3, xv + 8 * (c + 96));
+    }
+    for(; c < c1; c += 32) acc0 += dot8h(KLDG(a + c), xv + 8 * c);
+    const float acc = wsum_f((acc0 + acc1) + (acc2 + acc3));
+    if(lane == 0) tp[sg * NR + k] = acc;
+  }
+  __syncthreads();
+  for(int k = j; k < NR; k += blockDim.x){
+    float v = 0.f;
+    for(int sg = 0; sg < nseg; ++sg) v += tp[sg * NR + k];
+    t[k] = v;
+  }
+  __syncthreads();
+  const int RT = R0 + R1 + R2, step = gridDim.x * blockDim.x;
+  for(int g0 = blockIdx.x * blockDim.x + j; g0 < RT; g0 += 4 * step){
+    float acc[4];
+    float* yp[4];
+#pragma unroll
+    for(int u = 0; u < 4; ++u){
+      const int g = g0 + u * step;
+      acc[u] = 0.f;
+      yp[u] = 0;
+      if(g < RT){
+        int row = g, i = 0;
+        float* y = y0;
+        if(row >= R0){ row -= R0; i = 1; y = y1; if(row >= R1){ row -= R1; i = 2; y = y2; } }
+        const uint4* b = B + (long long)(g >> 5) * r8 * 32 + (g & 31);
+        for(int q = 0; q < r8; ++q) acc[u] += dot8h(KLDG(b + 32 * q), t + i * r + 8 * q);
+        yp[u] = y + row;
+      }
+    }
+#pragma unroll
+    for(int u = 0; u < 4; ++u) if(yp[u]) *yp[u] += acc[u];
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(512) k_lora2(
+    const float* __restrict__ x, int C, const uint4* __restrict__ A, int NR, int r,
+    const uint4* __restrict__ B, float* y0, int R0, float* y1, int R1, float* y2, int R2,
+    float* tp, unsigned long long* bar, int nseg){
+  /* k_lora with the down products split over the whole grid instead of repeated in every block (K1200: the
+     repeated A reads were 80% of the adapter's time). Phase 1: task = (rank row k, column segment sg), one warp
+     each over all warps of the grid, x read from global memory (L2); partial sums to tp[sg][k]. Then a grid
+     barrier: all blocks must be resident (the engine launches at most 2 blocks of 512 threads per multiprocessor,
+     no large shared arrays), and launches on one stream never overlap, so a 64-bit counter that only grows works
+     without a reset (each block waits for the next multiple of gridDim.x). Phase 2 as in k_lora. */
+  __shared__ float t[256];
+  const int j = threadIdx.x, lane = j & 31;
+  const int C8 = C >> 3, r8 = r >> 3;
+  const int nw = (gridDim.x * blockDim.x) >> 5, gw = (blockIdx.x * blockDim.x + j) >> 5;
+  const int seg = (C8 + nseg - 1) / nseg;
+  for(int task = gw; task < NR * nseg; task += nw){
+    const int k = task % NR, sg = task / NR;
+    const uint4* a = A + (long long)k * C8;
+    const int c0 = sg * seg, c1 = min(C8, c0 + seg);
+    float acc0 = 0.f, acc1 = 0.f;
+    int c = c0 + lane;
+    for(; c + 32 < c1; c += 64){
+      const uint4 w0 = KLDG(a + c), w1 = KLDG(a + c + 32);
+      const float4 u0 = KLDG((const float4*)x + 2 * c), u1 = KLDG((const float4*)x + 2 * c + 1);
+      const float4 v0 = KLDG((const float4*)x + 2 * (c + 32)), v1 = KLDG((const float4*)x + 2 * (c + 32) + 1);
+      const float uu[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+      const float vv[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+      acc0 += dot8h(w0, uu);
+      acc1 += dot8h(w1, vv);
+    }
+    for(; c < c1; c += 32){
+      const float4 u0 = KLDG((const float4*)x + 2 * c), u1 = KLDG((const float4*)x + 2 * c + 1);
+      const float uu[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+      acc0 += dot8h(KLDG(a + c), uu);
+    }
+    const float acc = wsum_f(acc0 + acc1);
+    if(lane == 0) tp[sg * NR + k] = acc;
+  }
+  __syncthreads();
+  if(j == 0){
+    __threadfence();
+    const unsigned long long old = atomicAdd(bar, 1ULL);
+    const unsigned long long target = (old / gridDim.x + 1) * gridDim.x;
+    while(*(volatile unsigned long long*)bar < target) ;
+    __threadfence();
+  }
+  __syncthreads();
+  for(int k = j; k < NR; k += blockDim.x){
+    float v = 0.f;
+    for(int sg = 0; sg < nseg; ++sg) v += ((volatile float*)tp)[sg * NR + k];
+    t[k] = v;
+  }
+  __syncthreads();
+  const int RT = R0 + R1 + R2, step = gridDim.x * blockDim.x;
+  for(int g0 = blockIdx.x * blockDim.x + j; g0 < RT; g0 += 4 * step){
+    float acc[4];
+    float* yp[4];
+#pragma unroll
+    for(int u = 0; u < 4; ++u){
+      const int g = g0 + u * step;
+      acc[u] = 0.f;
+      yp[u] = 0;
+      if(g < RT){
+        int row = g, i = 0;
+        float* y = y0;
+        if(row >= R0){ row -= R0; i = 1; y = y1; if(row >= R1){ row -= R1; i = 2; y = y2; } }
+        const uint4* b = B + (long long)(g >> 5) * r8 * 32 + (g & 31);
+        for(int q = 0; q < r8; ++q) acc[u] += dot8h(KLDG(b + 32 * q), t + i * r + 8 * q);
+        yp[u] = y + row;
+      }
+    }
+#pragma unroll
+    for(int u = 0; u < 4; ++u) if(yp[u]) *yp[u] += acc[u];
+  }
+}
+
+/* ---- gated-delta-net layer prologue: k_gdn_gates + k_gdn_conv + k_l2w in one launch --------------------------------
+   grid NK + NV, block 256. Block b < NK: the conv (and conv state) of q head b and k head b (256 channels), then the
+   L2 norm of each (warp 0: q, warp 1: k) into qk. Block NK + h: the gates of value head h (beta, g) and the conv of its
+   128 v channels. Each channel and its state belongs to one block. Every value is computed with k_gdn_conv's,
+   k_l2w's and k_gdn_gates's expressions, in the same order. */
+extern "C" __global__ void k_gdn_pro(const float* __restrict__ qkv, float* __restrict__ conv, const float* __restrict__ cw,
+                                     float* __restrict__ cs, int C, float* __restrict__ qk, int NK,
+                                     const float* __restrict__ xn, const float* __restrict__ bw, const float* __restrict__ aw,
+                                     const float* __restrict__ dtb, const float* __restrict__ ssma, float* __restrict__ beta,
+                                     float* __restrict__ g, int n){
+  const int b = blockIdx.x, t = threadIdx.x;
+  if(b < NK){
+    const int c = (t < 128) ? (b * 128 + t) : (NK * 128 + b * 128 + (t - 128));
+    const float c0 = conv[c], c1 = conv[C + c], c2 = conv[2 * C + c], nw = qkv[c];
+    const float o = c0 * cw[4 * c] + c1 * cw[4 * c + 1] + c2 * cw[4 * c + 2] + nw * cw[4 * c + 3];
+    conv[c] = c1; conv[C + c] = c2; conv[2 * C + c] = nw;
+    cs[c] = o / (1.0f + expf(-o));
+    __syncthreads();
+    const int w = t >> 5, lane = t & 31;
+    if(w < 2){
+      const int r = (w == 0) ? b : (NK + b);       /* k_l2w row: q heads, then k heads */
+      const float* xr = cs + (long long)r * 128;
+      double acc = 0.0;
+      for(int e = lane; e < 128; e += 32){ const double v = (double)xr[e]; acc += v * v; }
+      acc = wsum_d(acc);
+      const float sc = 1.0f / fmaxf(sqrtf((float)acc), 1e-6f);
+      for(int e = lane; e < 128; e += 32) qk[(long long)r * 128 + e] = xr[e] * sc;
+    }
+    return;
+  }
+  const int h = b - NK;
+  if(t < 128){
+    const int c = 2 * NK * 128 + h * 128 + t;
+    const float c0 = conv[c], c1 = conv[C + c], c2 = conv[2 * C + c], nw = qkv[c];
+    const float o = c0 * cw[4 * c] + c1 * cw[4 * c + 1] + c2 * cw[4 * c + 2] + nw * cw[4 * c + 3];
+    conv[c] = c1; conv[C + c] = c2; conv[2 * C + c] = nw;
+    cs[c] = o / (1.0f + expf(-o));
+  }
+  __shared__ float sb[256];
+  __shared__ float sa[256];
+  float ab = 0.f, aa = 0.f;
+  for(int i = t; i < n; i += 256){
+    const float x = xn[i];
+    ab += bw[(long long)h * n + i] * x;
+    aa += aw[(long long)h * n + i] * x;
+  }
+  sb[t] = ab; sa[t] = aa;
+  __syncthreads();
+  for(int st = 128; st > 0; st >>= 1){
+    if(t < st){ sb[t] += sb[t + st]; sa[t] += sa[t + st]; }
+    __syncthreads();
+  }
+  if(t == 0){
+    beta[h] = 1.0f / (1.0f + expf(-sb[0]));
+    const float a = sa[0] + dtb[h];
+    const float sp = (a > 20.0f) ? a : log1pf(expf(fminf(a, 20.0f)));
+    g[h] = sp * ssma[h];
+  }
+}
+
+/* ---- gated-delta-net layer epilogue: k_rmsw (per value head) + k_smfold (gate, 512-point fold) in one launch -------
+   grid NV*128/512, block 512 (head size 128, fold chunk 512 or -512). Block c needs the 4 rows its chunk reads (with
+   the head permutation of k_smfold); warps 0..3 each compute one row's scale as k_rmsw does, then the gate and the
+   fold are k_smfold's. */
+extern "C" __global__ void k_gdn_epi(const float* __restrict__ xg, const float* __restrict__ wn, const float* __restrict__ a,
+                                        const float* __restrict__ sg, float* __restrict__ xo, int perm_nk, int perm_rep, int HB){
+  __shared__ float xs[512];
+  __shared__ float rsc[4];
+  const int c = blockIdx.x, j = threadIdx.x, w = j >> 5, lane = j & 31;
+  if(w < 4){
+    const int e = (c << 9) + (w << 7);              /* first element of this chunk's row w */
+    int src = e;
+    if(perm_rep > 1){
+      const int grouped = e >> 7, rep = grouped % perm_rep, nk = grouped / perm_rep;
+      src = 128 * (nk + perm_nk * rep);
+    }
+    const float* xr = xg + src;
+    double acc = 0.0;
+    for(int q = lane; q < 128; q += 32){ const double v = (double)xr[q]; acc += v * v; }
+    acc = wsum_d(acc);
+    if(lane == 0) rsc[w] = 1.0f / sqrtf((float)(acc / 128) + 1e-6f);
+  }
+  __syncthreads();
+  const int e = (c << 9) + j;
+  int src = e;
+  if(perm_rep > 1){
+    const int hd = e & 127, grouped = e >> 7;
+    const int rep = grouped % perm_rep, nk = grouped / perm_rep;
+    src = hd + 128 * (nk + perm_nk * rep);
+  }
+  const float outn = (xg[src] * rsc[j >> 7]) * wn[src & 127];
+  const float xa = a[src];
+  const float m = (xa / (1.0f + expf(-xa))) * outn;
+  xs[j] = sg[e] * m;
+  __syncthreads();
+  fwht_chunks(xs, 1, j);
+  xo[e] = (HB == 512) ? xs[j] * 0.044194173824159220878f : xs[j];
+}
+
+/* ---- attention layer prologue: k_cpq + k_rmsw (q and k head norms) + k_rope (q, k) + k_store_h (K, V) in one launch
+   grid NH + NHKV, block 256 (head size 256, RoPE on the first 64 dimensions). Block r < NH: q head r (the q half of
+   its [q | gate] row) -> norm -> RoPE -> qr. Block NH + r: k head r -> norm -> RoPE -> kro and the K cache row;
+   v head r -> the V cache row. Each value uses the expression of the kernel it replaces; warp 0 computes the row's
+   norm scale as k_rmsw does. */
+extern "C" __global__ void k_att_pro(const float* __restrict__ qn, float* __restrict__ kro, const float* __restrict__ vb,
+                                     const float* __restrict__ wq, const float* __restrict__ wk,
+                                     const float* __restrict__ cc, const float* __restrict__ ss,
+                                     float* __restrict__ qr, unsigned short* __restrict__ kd, unsigned short* __restrict__ vd,
+                                     int NH){
+  __shared__ float xr[256];
+  __shared__ float scs;
+  const int b = blockIdx.x, j = threadIdx.x, lane = j & 31;
+  const bool isq = b < NH;
+  const int r = isq ? b : b - NH;
+  const float x = isq ? qn[r * 512 + j] : kro[r * 256 + j];
+  xr[j] = x;
+  __syncthreads();
+  if(j < 32){
+    double acc = 0.0;
+    for(int e = lane; e < 256; e += 32){ const double v = (double)xr[e]; acc += v * v; }
+    acc = wsum_d(acc);
+    if(lane == 0) scs = 1.0f / sqrtf((float)(acc / 256) + 1e-6f);
+  }
+  __syncthreads();
+  const float nv = (xr[j] * scs) * (isq ? wq : wk)[j];
+  __syncthreads();
+  xr[j] = nv;
+  __syncthreads();
+  float o;
+  if(j < 32){ const float a = xr[j], bb = xr[j + 32]; o = a * cc[j] - bb * ss[j]; }
+  else if(j < 64){ const float a = xr[j - 32], bb = xr[j]; o = a * ss[j - 32] + bb * cc[j - 32]; }
+  else o = xr[j];
+  if(isq){ qr[r * 256 + j] = o; return; }
+  kro[r * 256 + j] = o;
+  unsigned short hk, hv;
+#if KHIP
+  { __half t1 = __float2half(o); hk = *(unsigned short*)&t1; __half t2 = __float2half(vb[r * 256 + j]); hv = *(unsigned short*)&t2; }
+#else
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hk) : "f"(o));
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hv) : "f"(vb[r * 256 + j]));
+#endif
+  kd[r * 256 + j] = hk;
+  vd[r * 256 + j] = hv;
 }

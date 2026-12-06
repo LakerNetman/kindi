@@ -5,6 +5,7 @@ Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICE
 """
 import configparser
 import hashlib
+import json
 import os
 import sys
 import urllib.request
@@ -26,6 +27,9 @@ MODELS = {
     "bonsai-27b": dict(file="Ternary-Bonsai-2-27B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2-27B-gguf",
                        sha="53107f530aa52eb00912263ab1ee29bd199261c87cd7b4ad4ca1318c1fe33ee3", size=5946648928,
                        one=7600, two=3800, what="Ternary-Bonsai-2 27B (ternary weights)"),
+    "bonsai25-27b": dict(file="Ternary-Bonsai-2.5-27B-PTQ1_0.gguf", repo="prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+                         sha="929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe", size=5993834848,
+                         one=7800, two=4000, what="Ternary-Bonsai-2.5 27B (ternary text model)"),
     "nemotron-e4b": dict(file="NVIDIA-Nemotron-3.5-Bolt-E4B-UD-Q3_K_XL.gguf", repo="unsloth/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
                          sha="3f8032b9d2c18536c4ac51b97959a563cc27434de99823640c98147edc62ce9b", size=4219133120,
                          one=3300, two=2400, what="NVIDIA Nemotron 3.5 Bolt E4B (Gemma 4), UD-Q3_K_XL"),
@@ -40,6 +44,15 @@ MODELS = {
                           sha="38854de649212dc2761006b75afbc41412e7531f763c3ff965bd31f969bb14f3", size=9472656320,
                           one=5800, two=0, what="Nemotron 3.5 Lightning 30B-A3B, ternary (Nota AI), Q2_0",
                           card="https://huggingface.co/boro64/Ternary-Nemotron-3.5-Lightning-30B-A3B-GGUF"),
+    # k09 models (0.9): the publishers' own Q4_K_M GGUFs
+    "minicpm5-2b": dict(file="MiniCPM5-2B-Q4_K_M.gguf", repo="openbmb/MiniCPM5-2B-GGUF",
+                        sha="ec2d5801640099e97d8d7e8003ad4d81f336e757811f03a26173dddf386602fd", size=1561318368,
+                        one=2400, two=0, what="OpenBMB MiniCPM5-2B, Q4_K_M (Apache-2.0)",
+                        card="https://huggingface.co/openbmb/MiniCPM5-2B"),
+    "lfm3-1.7b": dict(file="LFM3-1.7B-Q4_K_M.gguf", repo="LiquidAI/LFM3-1.7B-GGUF",
+                      sha="3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4", size=1099627808,
+                      one=1500, two=0, what="Liquid AI LFM3-1.7B, Q4_K_M (LFM Open License v1.0)",
+                      card="https://huggingface.co/LiquidAI/LFM3-1.7B"),
 }
 
 
@@ -75,11 +88,20 @@ def fits(m, cards):
 
 
 def model_dir(cfg):
-    return os.path.join(os.path.dirname(os.path.expanduser(cfg["pack"]).rstrip("/")) or ".", "models")
+    base = os.path.dirname(os.path.normpath(os.path.expanduser(cfg["pack"])))
+    if os.path.basename(base) == "packs":   # a pack that `kindi use` made (KINDI_HOME/packs/ID): the same home
+        base = os.path.dirname(base)
+    return os.path.join(base or ".", "models")
 
 
-def list_models(cfg, log=print):
+def list_models(cfg, log=print, as_json=False):
     cards = _cards()
+    if as_json:                      # for programs (Kindi Monitor's model selector): stdout only, no log lines
+        d = model_dir(cfg)
+        print(json.dumps([{"id": mid, "what": m["what"], "size_gb": round(m["size"] / 1e9, 1),
+                           "fits": fits(m, cards) or "", "downloaded": os.path.isfile(os.path.join(d, m["file"]))}
+                          for mid, m in MODELS.items()]))
+        return
     log("GPUs: %s" % (", ".join("%s (%d MiB)" % c for c in cards) or "none (the CPU engine runs the Bonsai models)"))
     d = model_dir(cfg)
     for mid, m in MODELS.items():

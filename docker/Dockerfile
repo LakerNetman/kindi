@@ -3,8 +3,8 @@
 # driver. CUDA 10.2 is the last toolkit with Kepler sm_30 support, and CuPy 9.6 the last CuPy built for it; the host
 # needs the NVIDIA driver (470 for Kepler) and the NVIDIA Container Toolkit. See docs/DOCKER.md.
 #
-#   docker build -t kindi:0.6.1 -f docker/Dockerfile --build-arg KINDI_VERSION=0.6.1 --build-arg KINDI_REVISION=$(git rev-parse HEAD) .
-#   docker run -d --name kindi --gpus all -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi:0.6.1
+#   docker build -t kindi:0.7.1 -f docker/Dockerfile --build-arg KINDI_VERSION=0.7.1 --build-arg KINDI_REVISION=$(git rev-parse HEAD) .
+#   docker run -d --name kindi --gpus all -p 127.0.0.1:8093:8093 -v kindi-data:/data -e KINDI_MODEL=bonsai-4b kindi:0.7.1
 #
 # The base image is pinned by digest, and the CUDA installer by sha256, so a rebuild gives the same toolchain.
 FROM ubuntu:18.04@sha256:152dc042452c496007f07ca9127571cb9c29697f42acbfad72324b2bb2e43c98
@@ -37,6 +37,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends gcc python3-dev
     && apt-get purge -y python3-dev && apt-get autoremove -y \
     && apt-get install -y --no-install-recommends libgomp1 && rm -rf /var/lib/apt/lists/*
 
+# The second path: the qwen engines (Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-27B) need PyTorch and NVRTC 12,
+# which do not run on Python 3.6 or CUDA 10.2. uv (pinned by sha256) installs a standalone CPython 3.11 and a venv
+# with PyTorch 2.6.0 for CUDA 12.4 (its pip nvidia packages bring NVRTC 12.4 and its builtins), as
+# tools/install_flashnext.sh does on a host. kindi.container starts this Python for a qwen model on a Pascal or newer
+# card with a driver for CUDA 12 (525 or newer), and Python 3.6 for everything else.
+ARG UV_VERSION=0.8.22
+ARG UV_SHA256=741ff1f5742c5a4a25d2f829e8395355e43f7a5ae2ebc6368e9ae2df0efb69cf
+ARG PY_NEW=3.11.13
+RUN wget -q --tries=5 --timeout=30 -O /tmp/uv.tar.gz \
+       https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz \
+    && echo "${UV_SHA256}  /tmp/uv.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/uv.tar.gz -C /tmp && mv /tmp/uv-x86_64-unknown-linux-gnu/uv /tmp/uv \
+    && export UV_PYTHON_INSTALL_DIR=/opt/kindi-python UV_NO_CACHE=1 \
+    && /tmp/uv python install ${PY_NEW} \
+    && /tmp/uv venv --python ${PY_NEW} /opt/kindi-cu12 \
+    && /tmp/uv pip install --python /opt/kindi-cu12/bin/python "torch==2.6.0" --index-url https://download.pytorch.org/whl/cu124 \
+    && /tmp/uv pip install --python /opt/kindi-cu12/bin/python "numpy<3" "Jinja2>=3.1" "fastapi>=0.100" "uvicorn>=0.23" \
+    && /opt/kindi-cu12/bin/python -c "import torch, numpy, fastapi, uvicorn, jinja2; print('torch', torch.__version__, torch.version.cuda)" \
+    && rm -rf /tmp/uv /tmp/uv.tar.gz /tmp/uv-x86_64-unknown-linux-gnu /root/.cache
+
 # a fixed non-root user (1000:1000) owns /data; the installer passes its own -u, rootless Docker/Podman use -u 0:0
 RUN groupadd -g 1000 kindi && useradd -u 1000 -g 1000 -m -d /home/kindi -s /usr/sbin/nologin kindi \
     && mkdir -p /data && chown 1000:1000 /data
@@ -52,7 +72,7 @@ USER 1000:1000
 ARG KINDI_VERSION=dev
 ARG KINDI_REVISION=unknown
 LABEL org.opencontainers.image.title="Kindi (NVIDIA CUDA)" \
-      org.opencontainers.image.description="Kindi: local LLM inference on low-cost GPUs. NVIDIA cards from Kepler on (CUDA 10.2), and the CPU engine." \
+      org.opencontainers.image.description="Kindi: local LLM inference on low-cost GPUs. NVIDIA cards from Kepler on (CUDA 10.2); the qwen engines on Pascal and newer with a CUDA 12 driver (PyTorch, CUDA 12.4); and the CPU engine." \
       org.opencontainers.image.source="https://github.com/ahtx/kindi" \
       org.opencontainers.image.url="https://amirhusain.com/kindi" \
       org.opencontainers.image.documentation="https://github.com/ahtx/kindi/blob/main/docs/DOCKER.md" \

@@ -7,7 +7,24 @@
 #include <string.h>
 #include <math.h>
 #include <omp.h>
+#include <stdlib.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
+#include <cpuid.h>
+#endif
+
+/* Six build tiers: AVX2/FMA/F16C, AVX2/F16C without FMA, AVX2/FMA without F16C, AVX2, AVX-only, and SSE2 (x86-64
+   baseline, for CPUs without AVX such as a Nehalem Xeon). kindi/cpu.py builds the tier the host supports and loads that
+   library; kc_isa()/kc_isa_name() report which tier was compiled, so a stale cache entry cannot run instructions the CPU
+   lacks. A tier sets the compiler flags of the whole engine; the ternary GEMV kernel is picked at run time by CPUID
+   (kc_kernel_name(): avx2, sse41 or scalar), and a build without F16C uses the software fp16 conversion below. Every
+   tier and kernel gives the same tokens. */
+
+#ifdef _WIN32
+#define KC_API __declspec(dllexport)      /* the ctypes loader needs the names in the DLL export table */
+#else
+#define KC_API
+#endif
 
 typedef struct { const uint8_t* W; const float* S; int R, C; } Mat;   /* W [R/8][C/128][64] u32 pair codes, S [R/8][C/128][8] */
 
@@ -46,8 +63,37 @@ static inline void span(long long n, int* a, int* b){
   const int nt = omp_get_num_threads(), id = omp_get_thread_num();
   *a = (int)(n * id / nt); *b = (int)(n * (id + 1) / nt);
 }
+/* fp16 <-> fp32. With F16C (-march=native on a CPU that has it) the hardware instructions; otherwise our own conversion
+   with the same results (IEEE binary16, round to nearest even), so a CPU without F16C builds and gives the same bits. */
+#if defined(__F16C__)
 static inline float h2f(uint16_t h){ return _cvtsh_ss(h); }
 static inline uint16_t f2h(float f){ return _cvtss_sh(f, 0); }
+#else
+static inline float h2f(uint16_t h){
+  const uint32_t sg = (uint32_t)(h & 0x8000u) << 16; uint32_t e = (h >> 10) & 31u, m = h & 1023u, u;
+  if(e == 31u) u = sg | 0x7f800000u | (m << 13);                       /* inf, NaN (payload kept) */
+  else if(e) u = sg | ((e + 112u) << 23) | (m << 13);                   /* normal */
+  else if(!m) u = sg;                                                   /* zero */
+  else { e = 113u; while(!(m & 1024u)){ m <<= 1; e--; } u = sg | (e << 23) | ((m & 1023u) << 13); }   /* subnormal */
+  float f; memcpy(&f, &u, 4); return f;
+}
+static inline uint16_t f2h(float f){
+  uint32_t x; memcpy(&x, &f, 4);
+  const uint32_t sg = (x >> 16) & 0x8000u, a = x & 0x7fffffffu;
+  if(a >= 0x7f800000u) return (uint16_t)(sg | 0x7c00u | (a > 0x7f800000u ? 0x200u | ((a >> 13) & 0x3ffu) : 0u));   /* inf, NaN */
+  if(a >= 0x477ff000u) return (uint16_t)(sg | 0x7c00u);                 /* rounds to inf (65520 and above) */
+  if(a < 0x33000001u) return (uint16_t)sg;                              /* at most half the smallest subnormal: zero (ties to even) */
+  if(a < 0x38800000u){                                                  /* result is a half subnormal */
+    const uint32_t m = (a & 0x7fffffu) | 0x800000u; const int sh = 126 - (int)(a >> 23);   /* 14..24 */
+    uint32_t r = m >> sh; const uint32_t rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1);
+    if(rem > half || (rem == half && (r & 1u))) r++;
+    return (uint16_t)(sg | r);
+  }
+  uint32_t r = ((a >> 13) - (112u << 10)); const uint32_t rem = a & 0x1fffu;   /* normal: rebias, round to nearest even */
+  if(rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r++;
+  return (uint16_t)(sg | r);
+}
+#endif
 static inline float silu(float x){ return x / (1.0f + expf(-x)); }
 static inline float sigm(float x){ return 1.0f / (1.0f + expf(-x)); }
 
@@ -75,7 +121,8 @@ static void fold(const Model* m, const float* v, const float* sg, float* out, in
    Per call, a table of the 8 nonzero pair sums for every column pair (m->T, C/2 x 8 floats); then one vpermps per
    8 rows x 2 columns. Per-group sums are scaled (the 8 rows' scales are contiguous) into a vector accumulator, so a
    row's result needs no horizontal sum. Every pair sum is formed once in fp32; no activation quantisation. */
-void kc_init(void){}
+static void kc_pick_kernel(void);
+KC_API void kc_init(void){ kc_pick_kernel(); }
 static void pair_tables(const float* x, float* T, int p0, int p1){
   for(int p = p0; p < p1; ++p){
     const float x0 = x[2 * p], x1 = x[2 * p + 1];
@@ -84,7 +131,9 @@ static void pair_tables(const float* x, float* T, int p0, int p1){
     t[4] = x0; t[5] = -x0 + x1; t[6] = x1; t[7] = x0 + x1;
   }
 }
-static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){
+#if defined(__x86_64__) || defined(__i386__)
+#define KC_X86 1
+static __attribute__((target("avx2,fma"))) void rows8_avx2(const Mat* A, float* y, const float* T, int b0, int b1){
   const int G = A->C / 128;
   const __m256i sh = _mm256_setr_epi32(0, 4, 8, 12, 16, 20, 24, 28);
   const __m256i f = _mm256_set1_epi32(15);
@@ -110,6 +159,106 @@ static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){
     _mm256_storeu_ps(y + rb * 8, acc);
   }
 }
+/* SSE4.1 (128-bit; a Nehalem Xeon has it, not AVX): the same arithmetic as the AVX2 kernel, lane by lane in two halves
+   of 4. The table lookup is two pshufb and a blend (the AVX2 kernel's vpermps); the last multiply-add of each group is
+   a scalar fmaf, so the fused rounding, and so every token, equals the AVX2 kernel's. */
+static __attribute__((target("sse4.1"))) void rows8_sse41(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const uint32_t* P = (const uint32_t*)A->W;
+  /* the nibble of lane l (l = 0..3, then 4..7) is nibble l of the word: pshufb puts byte l/2 in the lane's low byte,
+     lanes with an odd l then take its high nibble */
+  const __m128i sel0 = _mm_setr_epi8(0, -1, -1, -1, 0, -1, -1, -1, 1, -1, -1, -1, 1, -1, -1, -1);
+  const __m128i sel1 = _mm_setr_epi8(2, -1, -1, -1, 2, -1, -1, -1, 3, -1, -1, -1, 3, -1, -1, -1);
+  const __m128i m15 = _mm_set1_epi32(15), m3 = _mm_set1_epi32(3);
+  const __m128i rep = _mm_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12), seq = _mm_set1_epi32(0x03020100);
+  for(int rb = b0; rb < b1; ++rb){
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      __m128 s0a = _mm_setzero_ps(), s0b = s0a, s1a = s0a, s1b = s0a;
+#define KC_LANES(W, SEL, TL, TH, SA) do {         const __m128i x = _mm_shuffle_epi8(W, SEL);         const __m128i c = _mm_blend_epi16(_mm_and_si128(x, m15), _mm_and_si128(_mm_srli_epi32(x, 4), m15), 0xCC);         const __m128i bi = _mm_add_epi32(_mm_shuffle_epi8(_mm_slli_epi32(_mm_and_si128(c, m3), 2), rep), seq);         const __m128 va = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(TL), bi));         const __m128 vb = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_castps_si128(TH), bi));         const __m128 v = _mm_blendv_ps(va, vb, _mm_castsi128_ps(_mm_slli_epi32(c, 29)));   /* index bit 2 (the sign bit of the blend) */         const __m128 z = _mm_castsi128_ps(_mm_srai_epi32(_mm_slli_epi32(c, 28), 31));       /* code 8: zero */         SA = _mm_add_ps(SA, _mm_andnot_ps(z, v)); } while(0)
+      for(int p = 0; p < 64; p += 2){
+        const __m128i w0 = _mm_set1_epi32((int)pw[p]), w1 = _mm_set1_epi32((int)pw[p + 1]);
+        const float* t0 = pt + 8 * p; const float* t1 = t0 + 8;
+        const __m128 a0 = _mm_load_ps(t0), a1 = _mm_load_ps(t0 + 4), b0_ = _mm_load_ps(t1), b1_ = _mm_load_ps(t1 + 4);
+        KC_LANES(w0, sel0, a0, a1, s0a); KC_LANES(w0, sel1, a0, a1, s0b);
+        KC_LANES(w1, sel0, b0_, b1_, s1a); KC_LANES(w1, sel1, b0_, b1_, s1b);
+      }
+#undef KC_LANES
+      float sum[8]; _mm_storeu_ps(sum, _mm_add_ps(s0a, s1a)); _mm_storeu_ps(sum + 4, _mm_add_ps(s0b, s1b));
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      for(int l = 0; l < 8; ++l) acc[l] = fmaf(sum[l], S[l], acc[l]);
+    }
+    for(int l = 0; l < 8; ++l) y[rb * 8 + l] = acc[l];
+  }
+}
+#endif
+/* the same arithmetic lane by lane in plain C (8 lanes, two partial sums, one fused multiply-add per group): equals the
+   vector kernels bit for bit */
+static void rows8_scalar(const Mat* A, float* y, const float* T, int b0, int b1){
+  const int G = A->C / 128;
+  const uint32_t* P = (const uint32_t*)A->W;
+  for(int rb = b0; rb < b1; ++rb){
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for(int g = 0; g < G; ++g){
+      const uint32_t* pw = P + ((size_t)rb * G + g) * 64;
+      const float* pt = T + (size_t)g * 64 * 8;
+      float s0[8] = {0, 0, 0, 0, 0, 0, 0, 0}, s1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      for(int p = 0; p < 64; p += 2)
+        for(int l = 0; l < 8; ++l){
+          const uint32_t c0 = (pw[p] >> (4 * l)) & 15u, c1 = (pw[p + 1] >> (4 * l)) & 15u;
+          s0[l] += (c0 & 8u) ? 0.0f : pt[8 * p + (c0 & 7u)];                 /* code 8 is zero */
+          s1[l] += (c1 & 8u) ? 0.0f : pt[8 * p + 8 + (c1 & 7u)];
+        }
+      const float* S = A->S + ((size_t)rb * G + g) * 8;
+      for(int l = 0; l < 8; ++l) acc[l] = fmaf(s0[l] + s1[l], S[l], acc[l]);
+    }
+    for(int l = 0; l < 8; ++l) y[rb * 8 + l] = acc[l];
+  }
+}
+
+typedef void (*rows8_fn)(const Mat*, float*, const float*, int, int);
+static rows8_fn rows8_impl = rows8_scalar;
+static const char* kc_kernel = "scalar";
+/* The GEMV kernel for this CPU, picked at run time whatever tier was compiled (each kernel carries its own target
+   attribute): AVX2 with FMA, else SSE4.1, else plain C. KINDI_CPU_KERNEL=avx2|sse41|scalar picks one, for tests;
+   kc_kernel_name() reports it. All three give the same bits (one fused multiply-add per group). */
+#ifdef KC_X86
+/* CPUID and XGETBV directly (not __builtin_cpu_supports, whose __cpu_model needs compiler-rt under clang for MSVC):
+   AVX counts only when the OS saves the YMM state */
+static void kc_cpu(int* avx, int* avx2fma, int* sse41){
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  *avx = *avx2fma = *sse41 = 0;
+  if(!__get_cpuid(1, &a, &b, &c, &d)) return;
+  *sse41 = (c >> 19) & 1;
+  const int fma = (c >> 12) & 1;
+  if(((c >> 27) & 1) && ((c >> 28) & 1)){                          /* OSXSAVE and AVX */
+    unsigned lo, hi; __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0)); (void)hi;
+    *avx = (lo & 6u) == 6u;                                         /* XMM and YMM state enabled */
+  }
+  if(*avx && __get_cpuid_max(0, 0) >= 7){
+    __cpuid_count(7, 0, a, b, c, d);
+    *avx2fma = ((b >> 5) & 1) && fma;
+  }
+}
+#endif
+static void kc_pick_kernel(void){
+  const char* want = getenv("KINDI_CPU_KERNEL");
+  if(want && !*want) want = NULL;                                     /* set but empty: as if unset */
+#ifdef KC_X86
+  int avx, avx2, sse41;
+  kc_cpu(&avx, &avx2, &sse41);
+  if(avx2 && (!want || !strcmp(want, "avx2"))){ rows8_impl = rows8_avx2; kc_kernel = "avx2"; return; }
+  /* SSE4.1 only on a CPU that also has AVX (Sandy Bridge and later): on a Nehalem Xeon W3503 the SSE kernel took 1,129 s
+     against 760 s for plain C on the same 3 prompts (pshufb and blendv are slow there), and on an AVX2 Xeon D-1541 (SSE forced) 30.6 s
+     against 57 s. KINDI_CPU_KERNEL=sse41 forces it anyway. */
+  if(sse41 && (want ? (!strcmp(want, "sse41") || !strcmp(want, "avx2")) : avx)){ rows8_impl = rows8_sse41; kc_kernel = "sse41"; return; }
+#endif
+  rows8_impl = rows8_scalar; kc_kernel = "scalar";
+}
+static void rows8(const Mat* A, float* y, const float* T, int b0, int b1){ rows8_impl(A, y, T, b0, b1); }
+KC_API const char* kc_kernel_name(void){ return kc_kernel; }
 
 /* inside the parallel region: up to 3 matrices with the same input; the threads build the pair tables, then split
    the concatenated rows in 8-row blocks; ends in a barrier */
@@ -301,14 +450,40 @@ static void attn(Model* m, Layer* L, int pos, int add){
   gemv1(m, &L->o, m->y, m->xp);
 }
 
-static void ffn(Model* m, Layer* L){
+static void ffn_input(Model* m, Layer* L){
   TS(5);
   rmsfold(m, L->post_norm, 1);
   { const Mat* a[2] = {&L->ffg, &L->ffu}; float* yy[2] = {m->ffg, m->ffu}; gemv(m, 2, a, yy, m->xp); }
   #pragma omp for schedule(static)
   for(int e = 0; e < m->NFF; ++e) m->m[e] = silu(m->ffg[e]) * m->ffu[e];
   fold(m, m->m, m->sF, m->xp, m->NFF);
+}
+
+static void ffn_down(Model* m, Layer* L){
   gemv1(m, &L->ffd, m->y, m->xp);
+}
+
+static void ffn(Model* m, Layer* L){
+  ffn_input(m, L);
+  ffn_down(m, L);
+}
+
+static void layer_body(Model* m, int il, int pos, int add){
+  Layer* L = m->L + il;
+  if(L->is_attn) attn(m, L, pos, add); else gdn(m, L, add);
+  ffn(m, L);
+}
+
+static void head_body(Model* m, int add, int* best){
+  TS(6);
+  rmsfold(m, m->out_norm, add);
+  gemv1(m, &m->head, m->logits, m->xp);
+  #pragma omp single
+  {
+    int bi = 0; float bv = m->logits[0];
+    for(int i = 1; i < m->head.R; ++i) if(m->logits[i] > bv){ bv = m->logits[i]; bi = i; }
+    *best = bi;
+  }
 }
 
 static void embed(Model* m, int tok){
@@ -333,28 +508,15 @@ static void embed(Model* m, int tok){
 }
 
 /* one token; head != 0: also the output head (logits in m->logits); returns the greedy token or -1 */
-int kc_step(Model* m, int tok, int pos, int head){
+KC_API int kc_step(Model* m, int tok, int pos, int head){
   int best = -1;
   t_last = omp_get_wtime(); t_cur = 0;
   #pragma omp parallel
   {
     embed(m, tok);
-    for(int il = 0; il < m->NL; ++il){
-      Layer* L = m->L + il;
-      if(L->is_attn) attn(m, L, pos, il > 0); else gdn(m, L, il > 0);
-      ffn(m, L);
-    }
-    if(head){
-      TS(6);
-      rmsfold(m, m->out_norm, 1);
-      gemv1(m, &m->head, m->logits, m->xp);
-      #pragma omp single
-      {
-        int bi = 0; float bv = m->logits[0];
-        for(int i = 1; i < m->head.R; ++i) if(m->logits[i] > bv){ bv = m->logits[i]; bi = i; }
-        best = bi;
-      }
-    } else {
+    for(int il = 0; il < m->NL; ++il) layer_body(m, il, pos, il > 0);
+    if(head) head_body(m, 1, &best);
+    else {
       #pragma omp single
       { for(int e = 0; e < m->D; ++e) m->h[e] += m->y[e]; }   /* keep h = the residual after the last block */
     }
@@ -363,5 +525,109 @@ int kc_step(Model* m, int tok, int pos, int head){
   return best;
 }
 
-int kc_sizeof_model(void){ return (int)sizeof(Model); }
-int kc_sizeof_layer(void){ return (int)sizeof(Layer); }
+/* Per-layer entry point for a CPU/GPU layer split (tandem).  kc_embed() puts the token vector in
+   m->h; each kc_layer() call treats m->h as the complete residual entering il and leaves the
+   complete residual leaving il in m->h.  The first block's residual is added to h by ffn(), and
+   the FFN output is added explicitly at the end, so m->y is never carried between calls.  The
+   whole-model kc_step() above stays a single OpenMP region; these calls open one region per part
+   and are for handing a layer to or from another backend. */
+KC_API void kc_embed(Model* m, int tok){
+  t_last = omp_get_wtime(); t_cur = 0;
+  #pragma omp parallel
+  { embed(m, tok); }
+  kc_times[t_cur] += omp_get_wtime() - t_last;
+}
+
+KC_API int kc_layer(Model* m, int il, int pos){
+  if(il < 0 || il >= m->NL || pos < 0 || pos >= m->ctx) return -1;
+  t_last = omp_get_wtime(); t_cur = 0;
+  #pragma omp parallel
+  {
+    #pragma omp single
+    { for(int e = 0; e < m->D; ++e) m->y[e] = 0.0f; }
+    #pragma omp barrier
+    layer_body(m, il, pos, 0);
+    #pragma omp single
+    { for(int e = 0; e < m->D; ++e) m->h[e] += m->y[e]; }
+  }
+  kc_times[t_cur] += omp_get_wtime() - t_last;
+  return 0;
+}
+
+/* The same layer without its FFN-down GEMV.  m->xp is left holding the folded FFN input;
+   m->y is zero so a caller can fill the down rows from one or more backends. */
+KC_API int kc_layer_ffn_input(Model* m, int il, int pos){
+  if(il < 0 || il >= m->NL || pos < 0 || pos >= m->ctx) return -1;
+  t_last = omp_get_wtime(); t_cur = 0;
+  #pragma omp parallel
+  {
+    #pragma omp single
+    { for(int e = 0; e < m->D; ++e) m->y[e] = 0.0f; }
+    #pragma omp barrier
+    Layer* L = m->L + il;
+    if(L->is_attn) attn(m, L, pos, 0); else gdn(m, L, 0);
+    ffn_input(m, L);
+    #pragma omp single
+    { for(int e = 0; e < m->D; ++e) m->y[e] = 0.0f; }
+  }
+  kc_times[t_cur] += omp_get_wtime() - t_last;
+  return 0;
+}
+
+/* One ternary matrix over an explicit row range, for a CPU/GPU row split.  The caller supplies
+   the packed rows and the complete input vector; this entry point does not touch the layer
+   schedule or the residual stream. */
+KC_API int kc_gemv(Model* m, const Mat* A, const float* x, float* y){
+  if(!m || !A || !x || !y) return -1;
+  t_last = omp_get_wtime(); t_cur = 0;
+  #pragma omp parallel
+  { gemv1(m, A, y, x); }
+  kc_times[t_cur] += omp_get_wtime() - t_last;
+  return 0;
+}
+
+KC_API int kc_head(Model* m){
+  int best = -1;
+  t_last = omp_get_wtime(); t_cur = 0;
+  #pragma omp parallel
+  { head_body(m, 0, &best); }
+  kc_times[t_cur] += omp_get_wtime() - t_last;
+  return best;
+}
+
+/* The compiled tier: 5 for the first entry of kindi/cpu.py:ISA_ORDER down to 0 for the last; the loader compares
+   kc_isa_name() with the tier it selected before the first model call. */
+KC_API int kc_isa(void){
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+  return 5;
+#elif defined(__AVX2__) && defined(__F16C__)
+  return 4;
+#elif defined(__AVX2__) && defined(__FMA__)
+  return 3;
+#elif defined(__AVX2__)
+  return 2;
+#elif defined(__AVX__)
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+KC_API const char* kc_isa_name(void){
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+  return "avx2-fma-f16c";
+#elif defined(__AVX2__) && defined(__F16C__)
+  return "avx2-f16c-no-fma";
+#elif defined(__AVX2__) && defined(__FMA__)
+  return "avx2-fma";
+#elif defined(__AVX2__)
+  return "avx2";
+#elif defined(__AVX__)
+  return "avx-only";
+#else
+  return "sse2";
+#endif
+}
+
+KC_API int kc_sizeof_model(void){ return (int)sizeof(Model); }
+KC_API int kc_sizeof_layer(void){ return (int)sizeof(Layer); }

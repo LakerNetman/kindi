@@ -10,10 +10,12 @@ import os
 import time
 
 import numpy as np
+from .jsonio import load_json
 try:
     import cupy as cp
-except ImportError:                   # a CPU-only host (KINDI_DEVICE=cpu)
-    cp = None
+    _CP_ERR = None
+except ImportError as _e:             # a CPU-only host (KINDI_DEVICE=cpu), or no GPU in the container
+    cp, _CP_ERR = None, _e
 
 
 def _cupy_arch_fix():
@@ -60,7 +62,7 @@ KERNELS = ("k_g4", "k_g4l", "k_fold_fwht", "k_rmsfold", "k_smfold", "k_l2w", "k_
            "k_attn_sq8t", "k_attn_vq8u", "k_attn_vq8g", "k_xrmsN", "k_attn_vq8w", "k_g5r4", "k_g5r8", "k_attn_sq8d", "k_g5r1", "k_g5r2", "k_g5n4",
            "k_g5r1s", "k_g5r2s", "k_g5r4s", "k_g5r8s",
            "k_g5a1", "k_g5a2", "k_g5a4", "k_g5a8",
-           "k_g5a1s", "k_g5a2s", "k_g5a4s", "k_g5a8s")
+           "k_g5a1s", "k_g5a2s", "k_g5a4s", "k_g5a8s", "k_lora", "k_lora2", "k_gdn_pro", "k_gdn_epi", "k_att_pro")
 
 
 
@@ -114,11 +116,11 @@ class Engine(object):
     """One sequence at a time. step(tok, pos) -> next token (greedy) with the logits left in self.ylog;
     feed(tok, pos) processes a prompt token without the output head."""
 
-    def __init__(self, pack, ctx=4096, clusters=None, log=print):
+    def __init__(self, pack, ctx=4096, clusters=None, log=print, lora=None):
         t0 = time.time()
         self.log = log
         self.ctx = int(ctx)
-        man = json.load(open(os.path.join(pack, "kindi_pack.json")))
+        man = load_json(os.path.join(pack, "kindi_pack.json"))
         if man.get("pack_format") != 1:
             raise SystemExit("kindi: pack format %r is not supported - re-run kindi convert" % man.get("pack_format"))
         self.dims = dict(DEFAULT_DIMS, **man.get("dimensions", {}))
@@ -128,6 +130,12 @@ class Engine(object):
         self.NH, self.NHKV, self.HD = self.dims["heads"], self.dims["kv_heads"], self.dims["head_dim"]
         self.NK, self.HK = self.dims["groups"], self.dims["state_size"]
         self.NV = self.dims["gdn_inner"] // self.HK
+        # the fused GDN and attention setup kernels (0.8): on by default (the same tokens and final logits as the separate
+        # kernels; write +4-30% on the GTX 1080, K1200 and RTX 3080, +1-2% on the 780M); KINDI_DENSE_FUSE=0 runs the
+        # separate kernels. The 27B runs on the plan engine (kindi.tp), which has no fused path.
+        fuse = os.environ.get("KINDI_DENSE_FUSE", "1") != "0"
+        self.fuse_gdn = fuse and self.HK == 128 and self.NV % 4 == 0 and self.HB >= 512
+        self.fuse_attn = fuse and self.HD == 256 and self.dims["rope_dim"] == 64
         self.CONV_CH = 2 * self.NK * self.HK + self.NV * self.HK
         self.NATT = self.NL // self.dims["full_attention_interval"]
         if self.NV % self.NK or self.NH != self.NHKV * 4:
@@ -145,8 +153,8 @@ class Engine(object):
                                                    prop["multiProcessorCount"], unit,
                                                    "" if prop["multiProcessorCount"] == 1 else "s",
                                                    prop["totalGlobalMem"] // 2 ** 20))
-        self.idx = json.load(open(os.path.join(pack, "index.json")))
-        self.bi = json.load(open(os.path.join(pack, "bcodes_index.json")))["tensors"]
+        self.idx = load_json(os.path.join(pack, "index.json"))
+        self.bi = load_json(os.path.join(pack, "bcodes_index.json"))["tensors"]
         self.hsl = None
         self.hs_force = None
         if clusters is not None:
@@ -186,10 +194,13 @@ class Engine(object):
         # output; 2048 = D on the 2B, 4096 != D on the 4B) and NFF (FFN down)
         sg = lambda w: cp.asarray(np.fromfile(os.path.join(pack, "signs_%d.f32" % w), dtype=np.float32))  # noqa: E731
         self.sD, self.sV, self.sA, self.sF = sg(self.D), sg(self.NV * self.HK), sg(self.NH * self.HD), sg(self.NFF)
+        self.lora_hash, self.lora, self.lora_by_name, self.lora_args = None, None, {}, {}
+        if lora is not None and lora[0]:
+            self.load_lora(*lora)
         # cp.asarray stages each upload through pinned host memory and CuPy keeps those blocks: give them back (the
         # 9B weights left ~4 GB of host RAM pinned)
         cp.get_default_pinned_memory_pool().free_all_blocks()
-        self.vocab = json.load(open(os.path.join(pack, "vocab.json")))
+        self.vocab = load_json(os.path.join(pack, "vocab.json"))
         z = lambda n, t=cp.float32: cp.zeros(n, dtype=t)  # noqa: E731
         Rh = VOCAB if self.hsl is None else self.hsl["Rp"]
         work = max(self.D, self.NFF, self.NV * self.HK)
@@ -251,8 +262,103 @@ class Engine(object):
             v = self._f32[name] = self.fl[off:off + rec["rows"] * rec["ne0"]]
         return v
 
+    def load_lora(self, key, tensors):
+        """A LoRA adapter (kindi.lora.resolve): per GEMV call of adapted tensors, their folded A' rows and their B'
+        rows concatenated (ranks padded to a common multiple of 8), for one k_lora launch after the GEMV. The chunked
+        prompt path (kindi.chunk1) reads the same arrays per tensor (lora_by_name)."""
+        calls = []
+        for il in range(self.NL):
+            p = "blk.%d." % il
+            if (il + 1) % self.dims["full_attention_interval"] == 0:
+                calls += [(p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"), (p + "attn_output.weight",)]
+            else:
+                calls += [(p + "attn_qkv.weight", p + "attn_gate.weight"), (p + "ssm_out.weight",)]
+            calls += [(p + "ffn_gate.weight", p + "ffn_up.weight"), (p + "ffn_down.weight",)]
+        tensors = dict(tensors)
+        merged = [n for n, v in tensors.items() if isinstance(v[0], str) and v[0] == "merge"]
+        for n in merged:                          # ssm_alpha / ssm_beta: W += s B A in the fp32 copy on the card
+            f = self.f32(n)
+            f += cp.asarray(tensors.pop(n)[1].reshape(-1))
+        left = set(tensors)
+        self.lora, nbytes = {}, 0
+        for names in calls:
+            have = [i for i, n in enumerate(names) if n in tensors]
+            if not have:
+                continue
+            left -= {names[i] for i in have}
+            C = int(self.w[names[have[0]]][3])
+            rc = -(-max(tensors[names[i]][0].shape[0] for i in have) // 8) * 8
+            if rc * len(have) > 256:
+                raise SystemExit("kindi: adapter on %s does not fit one k_lora launch (rank x tensors <= 256)"
+                                 % names[have[0]])
+            A = np.zeros((len(have) * rc, C), dtype=np.float16)
+            Bs, Rs = [], []
+            for k, i in enumerate(have):
+                a, b = tensors[names[i]]
+                A[k * rc:k * rc + a.shape[0]] = a
+                bp = np.zeros((b.shape[0], rc), dtype=np.float16)
+                bp[:, :b.shape[1]] = b
+                Bs.append(bp)
+                Rs.append(b.shape[0])
+            B = np.concatenate(Bs)
+            B = np.concatenate([B, np.zeros((-len(B) % 32, rc), dtype=np.float16)])    # 32-row tiles (k_lora)
+            B = B.reshape(-1, 32, rc // 8, 8).transpose(0, 2, 1, 3)
+            Ad, Bd = cp.asarray(A), cp.asarray(np.ascontiguousarray(B))
+            nbytes += Ad.nbytes + Bd.nbytes
+            lo = (have, Ad, np.int32(len(have) * rc), np.int32(rc), Bd, Rs)
+            self.lora[tuple(names)] = lo
+            r0 = 0
+            for k, i in enumerate(have):
+                self.lora_by_name[names[i]] = (lo, k, r0)
+                r0 += Rs[k]
+        if left:
+            raise SystemExit("kindi: the adapter has tensors Kindi does not adapt: %s" % ", ".join(sorted(left)[:4]))
+        self.lora_hash = key
+        # k_lora2: the down products split over the grid, 2 blocks of 512 threads per multiprocessor (all resident:
+        # its grid barrier needs that); k_lora: every block repeats them. One multiprocessor (K420) has nothing to
+        # split: k_lora (4B r16 write 9.06 vs 8.67 tok/s); more (K1200: 35.9 vs 33.2): k_lora2. KINDI_LORA_KERNEL=1|2
+        nmp = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)["multiProcessorCount"]
+        self.lora_kern = int(os.environ.get("KINDI_LORA_KERNEL", "1" if nmp == 1 else "2"))
+        self.lora_grid = min(int(os.environ.get("KINDI_LORA_BLOCKS", "0")) or 2 * nmp, 2 * nmp)
+        self.lora_tp = cp.zeros(256 * 64, dtype=cp.float32)
+        self.lora_bar = cp.zeros(1, dtype=cp.uint64)
+        self.log("LoRA adapter %s: %d tensors in %d launches per token, %.1f MiB%s" % (
+            key, len(tensors), len(self.lora), nbytes / 2 ** 20,
+            ", %d merged into fp32 weights" % len(merged) if merged else ""))
+
+    def lora_add(self, lo, x, outs):
+        """k_lora for one adapted GEMV call. The argument tuple is kept per call site (the same input and output
+        buffers every token), so the per-token Python cost is one dict lookup and the launch."""
+        key = (id(lo), id(x)) + tuple(id(o) for o in outs)
+        args = self.lora_args.get(key)
+        if args is None:
+            have, A, NR, rc, B, Rs = lo
+            ys = [outs[i] for i in have] + [outs[have[0]]] * (3 - len(have))
+            Rs = [np.int32(R) for R in Rs] + [np.int32(0)] * (3 - len(have))
+            args = (x, np.int32(A.shape[1]), A, NR, rc, B, ys[0], Rs[0], ys[1], Rs[1], ys[2], Rs[2])
+            if self.lora_kern == 2:
+                nw = self.lora_grid * 16
+                args += (self.lora_tp, self.lora_bar, np.int32(max(1, min(64, nw // int(NR)))))
+            self.lora_args[key] = args
+        if self.lora_kern == 2:
+            self.k.k_lora2((self.lora_grid,), (512,), args)
+        else:
+            self.k.k_lora((self.nsm,), (1024,), args)
+
+    def lora_rows(self, name):
+        """(A' [r][C] fp32, B' [R][r] fp32) of one adapted tensor, or None (the chunked prompt path; made per call:
+        a few hundred KB)"""
+        e = self.lora_by_name.get(name)
+        if e is None:
+            return None
+        (have, A, NR, rc, B, Rs), k, r0 = e
+        rc = int(rc)
+        Bu = B.transpose(0, 2, 1, 3).reshape(-1, rc)[r0:r0 + Rs[k]]
+        return A[k * rc:(k + 1) * rc].astype(cp.float32), Bu.astype(cp.float32)
+
     def gemv(self, names, x, outs, parts_ok=False):
-        """Up to three ternary tensors with the same input in one launch."""
+        """Up to three ternary tensors with the same input in one launch (+ their adapter, if any)."""
+        lo = self.lora.get(tuple(names)) if self.lora else None
         a = [self.w[n] for n in names]
         args = []
         for i in range(3):
@@ -266,11 +372,15 @@ class Engine(object):
             # every row, so a phase has 4x the work for the same table build and barriers; then add the parts
             args[2] = self.part
             self.k.k_g4((1, self.nsm), (1024,), tuple(args) + (x, a[0][3]))
-            if parts_ok:                          # the next rmsfold adds the parts (a block output in self.part)
+            if parts_ok and lo is None:           # the next rmsfold adds the parts (a block output in self.part)
                 return self.nsm
             self.k.k_sumparts(((R0 + 255) // 256,), (256,), (self.part, outs[0], np.int32(R0), np.int32(self.nsm)))
+            if lo is not None:
+                self.lora_add(lo, x, outs)
             return 1
         self.k.k_g4((self.nsm,), (1024,), tuple(args) + (x, a[0][3]))
+        if lo is not None:
+            self.lora_add(lo, x, outs)
         return 1
 
     def fold_args(self, width):
@@ -319,17 +429,29 @@ class Engine(object):
         p = "blk.%d." % il
         xn = self.rmsfold(h, p + "attn_norm.weight")
         self.gemv([p + "attn_qkv.weight", p + "attn_gate.weight"], self.xp, [self.qkv, self.zv])
-        self.k.k_gdn_gates((self.NV,), (256,), (xn, self.f32(p + "ssm_beta.weight"), self.f32(p + "ssm_alpha.weight"),
-                                           self.f32(p + "ssm_dt.bias"), self.f32(p + "ssm_a"), self.gb, self.gg,
-                                           np.int32(self.D)))
-        self.k.k_gdn_conv(((self.CONV_CH + 255) // 256,), (256,),
-                          (self.qkv, self.conv[il], self.f32(p + "ssm_conv1d.weight"), self.cs, np.int32(self.CONV_CH)))
-        self.k.k_l2w((4,), (256,), (self.cs, self.qkbuf, np.int32(self.HK), np.int32(2 * self.NK)))
+        if self.fuse_gdn:
+            self.k.k_gdn_pro((self.NK + self.NV,), (256,),
+                             (self.qkv, self.conv[il], self.f32(p + "ssm_conv1d.weight"), self.cs, np.int32(self.CONV_CH),
+                              self.qkbuf, np.int32(self.NK), xn, self.f32(p + "ssm_beta.weight"),
+                              self.f32(p + "ssm_alpha.weight"), self.f32(p + "ssm_dt.bias"), self.f32(p + "ssm_a"),
+                              self.gb, self.gg, np.int32(self.D)))
+        else:
+            self.k.k_gdn_gates((self.NV,), (256,), (xn, self.f32(p + "ssm_beta.weight"), self.f32(p + "ssm_alpha.weight"),
+                                                 self.f32(p + "ssm_dt.bias"), self.f32(p + "ssm_a"), self.gb, self.gg,
+                                                 np.int32(self.D)))
+            self.k.k_gdn_conv(((self.CONV_CH + 255) // 256,), (256,),
+                              (self.qkv, self.conv[il], self.f32(p + "ssm_conv1d.weight"), self.cs, np.int32(self.CONV_CH)))
+            self.k.k_l2w((4,), (256,), (self.cs, self.qkbuf, np.int32(self.HK), np.int32(2 * self.NK)))
         self.k.k_gdn_delta((self.NV,), (self.HK,), (self.M[il], self.qkbuf[:self.NK * self.HK], self.qkbuf[self.NK * self.HK:], self.cs[2 * self.NK * self.HK:],
                                           self.gg, self.gb, self.gout, np.float32(1.0 / np.sqrt(self.HK)), np.int32(self.NK)))
-        outn = self.rms_rows(self.gout, p + "ssm_norm.weight", self.NV, self.HK, self.outgdn)
         grid, hb = self.fold_args(self.NV * self.HK)
-        self.k.k_smfold(grid, (512,), (self.zv, outn, self.sV, self.xp, np.int32(self.HK), np.int32(self.NK), np.int32(self.NV // self.NK), hb))
+        if self.fuse_gdn:
+            self.k.k_gdn_epi(((self.NV * self.HK) // 512,), (512,),
+                             (self.gout, self.f32(p + "ssm_norm.weight"), self.zv, self.sV, self.xp,
+                              np.int32(self.NK), np.int32(self.NV // self.NK), hb))
+        else:
+            outn = self.rms_rows(self.gout, p + "ssm_norm.weight", self.NV, self.HK, self.outgdn)
+            self.k.k_smfold(grid, (512,), (self.zv, outn, self.sV, self.xp, np.int32(self.HK), np.int32(self.NK), np.int32(self.NV // self.NK), hb))
         self.fold_hi(self.xp, self.NV * self.HK)
         npart = self.gemv([p + "ssm_out.weight"], self.xp, [self.y], parts_ok=True)
         self.pending = npart
@@ -340,14 +462,20 @@ class Engine(object):
         self.rmsfold(h, p + "attn_norm.weight")
         self.gemv([p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"], self.xp,
                   [self.qn, self.kro, self.qkvbuf])
-        Kn = self.rms_rows(self.kro, p + "attn_k_norm.weight", self.NHKV, self.HD, self.kn)
-        qc = self.qn.reshape(self.NH, 2 * self.HD)[:, :self.HD].copy()
-        q = self.rms_rows(qc, p + "attn_q_norm.weight", self.NH, self.HD, self.fo)
         cs, sn = self.cos_t[pos], self.sin_t[pos]
-        self.k.k_rope((self.NH,), (256,), (q, cs, sn, self.qr, np.int32(self.HD)))
-        self.k.k_rope((self.NHKV,), (256,), (Kn, cs, sn, self.kro, np.int32(self.HD)))
-        self.Kc[kvi][pos] = self.kro.reshape(self.NHKV, self.HD)
-        self.Vc[kvi][pos] = self.qkvbuf.reshape(self.NHKV, self.HD)
+        if self.fuse_attn:
+            self.k.k_att_pro((self.NH + self.NHKV,), (256,),
+                             (self.qn, self.kro, self.qkvbuf, self.f32(p + "attn_q_norm.weight"),
+                              self.f32(p + "attn_k_norm.weight"), cs, sn, self.qr, self.Kc[kvi][pos],
+                              self.Vc[kvi][pos], np.int32(self.NH)))
+        else:
+            Kn = self.rms_rows(self.kro, p + "attn_k_norm.weight", self.NHKV, self.HD, self.kn)
+            qc = self.qn.reshape(self.NH, 2 * self.HD)[:, :self.HD].copy()
+            q = self.rms_rows(qc, p + "attn_q_norm.weight", self.NH, self.HD, self.fo)
+            self.k.k_rope((self.NH,), (256,), (q, cs, sn, self.qr, np.int32(self.HD)))
+            self.k.k_rope((self.NHKV,), (256,), (Kn, cs, sn, self.kro, np.int32(self.HD)))
+            self.Kc[kvi][pos] = self.kro.reshape(self.NHKV, self.HD)
+            self.Vc[kvi][pos] = self.qkvbuf.reshape(self.NHKV, self.HD)
         n = pos + 1
         nch = (n + 255) // 256
         Kall, Vall = self.Kc[kvi][:n], self.Vc[kvi][:n]
@@ -449,20 +577,57 @@ class Engine(object):
         return out
 
 
-PLAN_SMALL_HIP = ("gfx1151",)      # the AMD GPUs where the 2B / 4B / 9B take the plan engine (measured)
+PLAN_SMALL_HIP = ("gfx1151", "gfx1030")   # the AMD GPUs where the 2B / 4B / 9B take the plan engine (measured)
 
 
-def make_engine(pack, ctx=4096, clusters=None, log=print):
+def tc_hp_for(man):
+    """The activation precision the plan engine should use for this pack: "1", or None to leave the
+    environment alone.
+
+    A pack folded with Hadamard block 4096 (the 9B here) passes the tensor-core verify 4/4 only with the
+    high-precision activations (about 14 bits instead of 8, same weight traffic); with the default ones one
+    borderline prompt flips at token 36 (3/4), which is why `kindi/spec.py` refuses HB 4096 without them.
+    Measured on the RTX 4060 Ti: 9B 4/4 at 122.6 tok/s against 74.6-80.0 on the plain engine. So for those
+    packs the exact setting is the default rather than a flag every user has to find. An explicit
+    `KINDI_TC_HP` always wins, including `0` (which then stops with the measured explanation).
+
+    It is read once, when `kindi.spec` is imported, and caps the verify pass at T = 4, so a process that
+    loads an HB-4096 pack first keeps that cap for any later pack.
+    """
+    if os.environ.get("KINDI_TC", "0") != "1" or "KINDI_TC_HP" in os.environ:
+        return None
+    try:
+        hb = int(man.get("hadamard_block", 512))
+    except (TypeError, ValueError):
+        return None
+    return "1" if hb == 4096 else None
+
+
+def make_engine(pack, ctx=4096, clusters=None, log=print, lora=None):
     """Engine on one GPU, or the two-card tensor parallel engine (kindi.tp) when the weights do not fit one card and
     two GPUs are present. KINDI_TP=1 / 0 forces the choice."""
+    from .packcheck import check, PackError
+    try:
+        check(pack, "size")                 # B16: a pack file that changed size after kindi convert stops here
+    except PackError as e:
+        raise SystemExit("kindi: %s" % e)
     if os.environ.get("KINDI_DEVICE", "gpu") == "cpu" or cp is None:
+        if os.environ.get("KINDI_DEVICE", "gpu") != "cpu":
+            # B11: a container started without --gpus has no CUDA driver library, CuPy does not load, and the server
+            # ran on the CPU without a word. Say so (KINDI_DEVICE=cpu, as the installer sets for the CPU, is quiet).
+            why = str(_CP_ERR).splitlines()[0][:160] if _CP_ERR and str(_CP_ERR) else "CuPy is not installed"
+            log("WARNING: no GPU is visible (%s). Kindi runs on the CPU engine, much slower. In Docker, start the "
+                "container with --gpus all (NVIDIA) or the AMD devices, also when you publish the port to the "
+                "network; set KINDI_DEVICE=cpu to use the CPU on purpose" % why)
         from .cpu import Engine as CPUEngine
         if clusters is not None:
             log("the fast head is not available on the CPU: exact head")
+        if lora is not None and lora[0]:
+            raise SystemExit("kindi: LoRA adapters need the GPU engine (not the CPU engine yet)")
         return CPUEngine(pack, ctx=ctx, log=log)
     from .sched import blocking_sync
     blocking_sync(log)                      # before the first CUDA call (KINDI_BLOCKING_SYNC=0: off)
-    man = json.load(open(os.path.join(pack, "kindi_pack.json")))
+    man = load_json(os.path.join(pack, "kindi_pack.json"))
     force = os.environ.get("KINDI_TP", "")
     weights = int(man.get("bcodes_bytes", 0)) + int(man.get("dpm_bytes", 0))
     two = cp.cuda.runtime.getDeviceCount() >= 2
@@ -471,16 +636,32 @@ def make_engine(pack, ctx=4096, clusters=None, log=print):
     # head, Hadamard blocks of 1024, q8_0 K/V)
     plan_model = dims.get("heads", 8) != 4 * dims.get("kv_heads", 2) or int(man.get("hadamard_block", 512)) == 1024
     # AMD GPUs with many CUs (Strix Halo, gfx1151): the 2B, 4B and 9B (512- and 4096-point folds) also run faster on
-    # the plan engine's 5-trit products (2B write 173 -> 259, 9B 52 -> 89 tokens/s); measured there only
+    # the plan engine's 5-trit products (2B write 173 -> 259, 9B 52 -> 89 tokens/s); the Radeon PRO W6800 (gfx1030,
+    # 60 CUs): 2B write 209 -> 253, read 2,164 -> 4,463 tokens/s at 512
     if cp.cuda.runtime.is_hip and int(man.get("hadamard_block", 512)) in (512, 4096) and not two:
         arch = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id).get("gcnArchName", b"")
         arch = (arch.decode() if isinstance(arch, bytes) else str(arch)).split(":")[0]
         plan_model = plan_model or arch in PLAN_SMALL_HIP
     if force == "1" or (force != "0" and (plan_model or (two and weights > 0.9 * cp.cuda.runtime.memGetInfo()[1]))):
+        hp = tc_hp_for(man)
+        if hp is not None:
+            os.environ["KINDI_TC_HP"] = hp         # before kindi.spec is imported: it reads this once
+            log("Hadamard block 4096: high-precision activations on (token-exact; "
+                "KINDI_TC_HP=0 asks for the int8 activations, which matched 1 of 4 prompts on an RTX 3080)")
         from .tp import TPEngine
         from . import spec
         spec.install(log)                       # KINDI_TC=1: tensor-core plans (one sm_80+ card); no-op otherwise
         if clusters is not None:
             log("the fast head is not available with two cards: exact head")
+        if lora is not None and lora[0]:
+            raise SystemExit("kindi: LoRA adapters need the single-card engine (not the plan engine yet)")
         return TPEngine(pack, ctx=ctx, log=log)
-    return Engine(pack, ctx=ctx, clusters=clusters, log=log)
+    # U3: a card another process holds stops here with the holders named, not as a CuPy traceback
+    from . import vramguard
+    vramguard.check((weights >> 20) + vramguard.MARGIN_MIB, "this model's weights", log=log)
+    try:
+        return Engine(pack, ctx=ctx, clusters=clusters, log=log, lora=lora)
+    except cp.cuda.memory.OutOfMemoryError as e:
+        free = cp.cuda.runtime.memGetInfo()
+        vramguard.check(10 ** 9, "the weights and a %d-token context (%s)" % (ctx, str(e).split(".")[0]), log=log)
+        raise SystemExit("kindi: out of GPU memory loading the model (%d MiB free): %s" % (free[0] >> 20, e))

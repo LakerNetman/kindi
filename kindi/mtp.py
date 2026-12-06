@@ -169,6 +169,8 @@ class MTPDraft(object):
         self.s = s
         z = np.load(path)
         m = self.meta = json.loads(bytes(z["meta"]).decode())
+        if m.get("base_sha256") and m["base_sha256"] != eng.man.get("source_sha256"):
+            raise ValueError("the MTP head was made for a different base checkpoint")
         D, NH, NHKV, HD, NFF, W = m["D"], m["NH"], m["NHKV"], m["HD"], m["NFF"], m["W"]
         assert D == s.D and HD == 256 and W <= 64, (D, s.D, HD, W)
         self.D, self.NH, self.NHKV, self.HD, self.NFF, self.W = D, NH, NHKV, HD, NFF, W
@@ -204,8 +206,8 @@ class MTPDraft(object):
         P.add(SK.k_rmsfold_qT, (D // HB, 1), (512,), (self.src, b["Y"], self.h2, self.ones, s.sD, self.xn, self.xp,
                                                       i32(D), i32(0), i32(HB), TT, i32(D), i32(D), i32(D), i32(D),
                                                       i32(work), b["XQ"], b["XS"], b["XA"], i32(0)))
-        # (k_rmsfold_qT's last argument, hp: 0 = one int8 row per token, as the head GEMV below reads them. 0.5.0
-        # added it to the kernel but not here, so the head's CUDA graph did not build: fixed in 0.6.1)
+        # (the last argument: k_rmsfold_qT's hp flag, 0 = one int8 row per token, as the head GEMV below reads them.
+        # 0.5.0 added it to the kernel but not here: the 2B's MTP profile failed with cuGraphAddKernelNode 1, B18)
         _, Wt, R, C = s.w[s.head_name]
         R, C = int(R), int(C)
         nw, sp = _sp.tune(s, R, C)

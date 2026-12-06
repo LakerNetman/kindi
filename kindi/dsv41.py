@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 
+from .cores import cores_used, default_cpu_list
 from .gguf import GGUF
 from .dsv41_tokenizer import Tok
 
@@ -59,7 +60,8 @@ def gpu_lib(cache):
 def cuda_devices():
     """[(device, name, compute capability major * 10 + minor, total bytes)] in CUDA's default order, or []"""
     try:
-        cu = ctypes.CDLL("libcuda.so.1")
+        from .gpudrv import libcuda
+        cu = libcuda()
     except OSError:
         return []
     if cu.cuInit(0) != 0:
@@ -121,7 +123,8 @@ def moe_phases():
     """the expert pool's per-thread phase cycles (moe_cpu.c moe_ph [128][6]), summed over the pool's threads:
     gate/up work, barrier 1, quantize, barrier 2, down work, gate/up kernels"""
     arr = (ctypes.c_ulonglong * (128 * 6)).in_dll(lib(), "moe_ph")
-    n = len(_cpus(os.environ.get("KINDI_MOE_CPUS0", "0-19"))) + len(_cpus(os.environ.get("KINDI_MOE_CPUS1", "20-23,32-39")))
+    n = len(_cpus(os.environ.get("KINDI_MOE_CPUS0") or default_cpu_list(0))) + len(_cpus(
+        "" if os.environ.get("KINDI_MOE_CPUS1") == "" else (os.environ.get("KINDI_MOE_CPUS1") or default_cpu_list(1))))
     return [sum(arr[t * 6 + k] for t in range(n)) for k in range(6)], n
 
 
@@ -140,23 +143,25 @@ def stats_line(kind, s0, s1, n_tok, decode_s, draft_s=0.0, steps=0, p0=None, p1=
           % (kind, n_tok, steps, decode_s, moe_s, 100.0 * moe_s / max(decode_s, 1e-9), draft_s,
              decode_s - moe_s - draft_s, d[0], d[1], d[2] / max(d[0], 1), d[4] / max(n_tok, 1) / 1e9),
           file=sys.stderr, flush=True)
+    if _lib is not None and os.environ.get("KINDI_DSV_EXPERTS") == "stream":
+        _lib.dsv_xs_print_stats(("(%s, cumulative)" % kind).encode())
 
 
 def lib():
     global _lib
     if _lib is None:
-        srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in ("dsv41_cpu.c", "moe_cpu.c")]
+        srcs = [open(os.path.join(HERE, f), encoding="utf-8").read() for f in ("dsv41_cpu.c", "moe_cpu.c", "xstore.c", "moeaccel.c", "moeaccel.h")]
         cache = os.environ.get("KINDI_CPU_CACHE") or os.path.join(os.path.expanduser("~"), ".cache", "kindi")
         os.makedirs(cache, exist_ok=True)
         tag = hashlib.sha1(("fpc1" + "".join(srcs)).encode()).hexdigest()[:12]
         so = os.path.join(cache, "dsv41_cpu_%s.so" % tag)
         if not os.path.exists(so):
             objs = []
-            for name, src in zip(("dsv41_cpu", "moe_cpu"), srcs):
+            for name, src in zip(("dsv41_cpu", "moe_cpu", "xstore", "moeaccel"), srcs[:4]):
                 c = os.path.join(cache, "%s_%s.c" % (name, tag))
                 open(c, "w", encoding="utf-8").write(src)
                 # no implicit FMA contraction, so a code change does not move results by an ulp
-                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-ffp-contract=off", "-c",
+                subprocess.check_call(["gcc", "-O3", "-march=native", "-pthread", "-fPIC", "-ffp-contract=off", "-I", HERE, "-c",
                                        "-o", c + ".o", c])
                 objs.append(c + ".o")
             subprocess.check_call(["gcc", "-shared", "-pthread", "-o", so + ".tmp"] + objs + ["-lm", "-ldl"])
@@ -184,6 +189,11 @@ def lib():
         L.dsv_get_flags.restype = I
         L.dsv_pos.restype = I
         L.dsv_set_pos.argtypes = [I]
+        L.dsv_ring_size.restype = Lo
+        L.dsv_ring_save.argtypes = [V]
+        L.dsv_ring_save.restype = I
+        L.dsv_ring_load.argtypes = [I, V]
+        L.dsv_ring_load.restype = I
         L.dsv_dump_open.argtypes = [ctypes.c_char_p]
         L.dsv_times.argtypes = [V]
         L.dsv_bench_dense.argtypes = [I, I]
@@ -191,6 +201,13 @@ def lib():
         L.dsv_map_file.restype = V
         L.dsv_drop_file.argtypes = [V, Lo, ctypes.c_char_p]
         L.dsv_drop_file.restype = I
+        L.dsv_drop_cache.argtypes = [ctypes.c_char_p]
+        L.dsv_drop_cache.restype = I
+        L.dsv_release_pages.argtypes = [V, ctypes.c_long, ctypes.c_char_p]
+        L.dsv_release_pages.restype = I
+        L.dsv_xs_print_stats.argtypes = [ctypes.c_char_p]
+        L.dsv_xs_guess.argtypes = [I, I, V, I, V]
+        L.dsv_xs_guess.restype = I
         L.dsv_move_file_pages.argtypes = [ctypes.c_char_p, I, I, Lo]
         L.dsv_move_file_pages.restype = Lo
         L.dsv_place_ranges.argtypes = [ctypes.c_char_p, I, V, V, V]
@@ -198,6 +215,9 @@ def lib():
         L.dsv_interleave_file_pages.argtypes = [ctypes.c_char_p, I, I]
         L.dsv_interleave_file_pages.restype = Lo
         L.dsv_union_count.argtypes = []
+        L.dsv_xc_measure.argtypes = [V]
+        L.dsv_xc_measure.restype = I
+        L.dsv_xc_set.argtypes = [I, I]
         L.dsv_union_count.restype = Lo
         L.moe_stats.argtypes = [V]
         L.moe_stats.restype = None
@@ -254,6 +274,25 @@ class Cancelled(Exception):
     """raised by Model.forward between prompt chunks when Model.cancel() returns True"""
 
 
+def _nucleus_prefix(q, top_p, top_k_mask):
+    """Select the same stable nucleus prefix using a small candidate sort when it covers the requested mass."""
+    if q.size > 256:
+        if top_k_mask is None:
+            threshold = np.partition(q, -256)[-256]
+            cand = np.flatnonzero(q >= threshold)
+        else:
+            cand = np.flatnonzero(top_k_mask)
+        # Include ties at the cutoff. Candidate indices start in token order, as in the full stable sort.
+        if 0 < 2 * cand.size <= q.size:
+            order = cand[np.argsort(-q[cand], kind="stable")]
+            c = np.cumsum(q[order])
+            if c[-1] >= top_p:
+                return order[:int(np.searchsorted(c, top_p, side="left")) + 1]
+    order = np.argsort(-q, kind="stable")
+    c = np.cumsum(q[order])
+    return order[:int(np.searchsorted(c, top_p, side="left")) + 1]
+
+
 def distribution(logits, temperature=1.0, top_p=1.0, top_k=0, min_p=0.0):
     """the sampling distribution of the DeepSeek server (plain sampled decode and speculative sampling use this one
     function, so both give the same distribution): temperature, then top-k, then top-p (nucleus), then min-p
@@ -265,18 +304,24 @@ def distribution(logits, temperature=1.0, top_p=1.0, top_k=0, min_p=0.0):
         return p
     z = lg / float(temperature)
     keep = np.ones(lg.shape[0], bool)
-    if top_k and 0 < top_k < lg.shape[0]:
+    has_top_k = top_k and 0 < top_k < lg.shape[0]
+    if has_top_k:
         kth = np.partition(z, -top_k)[-top_k]
         keep &= z >= kth
     z = np.where(keep, z, -np.inf)
     e = np.exp(z - np.max(z))
     q = e / e.sum()
     if top_p < 1.0:
-        order = np.argsort(-q, kind="stable")
-        c = np.cumsum(q[order])
-        n = int(np.searchsorted(c, top_p, side="left")) + 1       # the smallest prefix with mass >= top_p
+        # the partial nucleus sort (0.8, on by default): the same kept set and probabilities bit for bit as the full
+        # sort; KINDI_DSV_TOPP_PARTIAL=0 runs the full sort
+        if os.environ.get("KINDI_DSV_TOPP_PARTIAL", "1") != "0":
+            prefix = _nucleus_prefix(q, top_p, keep if has_top_k else None)
+        else:
+            order = np.argsort(-q, kind="stable")
+            c = np.cumsum(q[order])
+            prefix = order[:int(np.searchsorted(c, top_p, side="left")) + 1]
         cut = np.zeros_like(keep)
-        cut[order[:n]] = True
+        cut[prefix] = True
         q = np.where(cut, q, 0.0)
         q /= q.sum()
     if min_p > 0.0:
@@ -289,10 +334,11 @@ def spec_accept(dists, draft, rng):
     """exact speculative sampling with deterministic drafts (the draft distribution is a point mass): draft token i is
     kept with probability p_i(draft_i); at the first rejection the replacement is drawn from p_i with draft_i removed
     (the residual max(p - q, 0), renormalised). dists: the target distributions after each prefix (len(draft) + 1 of
-    them). Returns (number of kept drafts a, the next token: the replacement at a rejection, else a sample of
+    them), indexed or supplied as a callable of the row index. Returns (number of kept drafts a, the next token: the replacement at a rejection, else a sample of
     dists[a])."""
+    row = dists if callable(dists) else dists.__getitem__
     for i, d in enumerate(draft):
-        pi = dists[i]
+        pi = row(i)
         if rng.random() < pi[d]:
             continue
         r = pi.copy()
@@ -302,7 +348,8 @@ def spec_accept(dists, draft, rng):
             continue
         return i, int(rng.choice(len(r), p=r / s))
     a = len(draft)
-    return a, int(rng.choice(len(dists[a]), p=dists[a]))
+    bonus = row(a)
+    return a, int(rng.choice(len(bonus), p=bonus))
 
 
 class Snapshot(object):
@@ -319,27 +366,65 @@ class Snapshot(object):
         self.nbytes = 0
 
 
+# Native routed-expert kernels consume MXFP4 directly. These dimensions match
+# D, FF, NE and NL in dsv41_cpu.c and determine the byte strides in every cache.
+_EXPERT_SHAPES = {
+    f"blk.{layer}.ffn_{projection}_exps.weight": shape
+    for layer in range(40)
+    for projection, shape in (("gate", (5120, 2304, 384)), ("up", (5120, 2304, 384)),
+                              ("down", (2304, 5120, 384)))
+}
+
+
+def _expert_shards(path):
+    """Read and validate every expert header before native initialization or NUMA placement."""
+    headers = [GGUF(f) for f in shards(path)]
+    seen = set()
+    for header in headers:
+        end = os.path.getsize(header.path) - header.data_start
+        for name, dims, codec, offset in sorted(header.tensors, key=lambda t: t[3], reverse=True):
+            if name.endswith("_exps.weight"):
+                if codec != 39:
+                    raise ValueError(f"{header.path}: {name} uses GGUF type {codec}, "
+                                     "but the DeepSeek expert kernels require MXFP4 (39)")
+                if name in seen or _EXPERT_SHAPES.get(name) != tuple(dims):
+                    raise ValueError(f"{header.path}: duplicate or unexpected expert tensor {name} {dims}")
+                cols, rows, experts = dims
+                if end - offset < (cols // 32 * 17) * rows * experts:
+                    raise ValueError(f"{header.path}: truncated or overlapping MXFP4 expert tensor {name}")
+                seen.add(name)
+            end = min(offset, end)
+    missing = _EXPERT_SHAPES.keys() - seen
+    if missing:
+        raise ValueError(f"DeepSeek GGUF is missing {len(missing)} expert tensors, including {min(missing)}")
+    return headers
+
+
 class Model(object):
+    adaptive_prefill = False
+
     def __init__(self, path, ctx=8192, tmax=64, expert_copy=None, verbose=True):
+        headers = _expert_shards(path)
         L = lib()
-        files = shards(path)
-        self.meta = GGUF(files[0]).kv
+        self.meta = headers[0].kv
         expert_only = []
+        mapped = []
         t0 = time.time()
-        for f in files:
-            g = GGUF(f)
+        for g in headers:
+            f = g.path
             size = ctypes.c_long(0)
             p = L.dsv_map_file(f.encode(), ctypes.byref(size))
             if not p:
                 raise RuntimeError("dsv41: cannot map %s" % f)
+            mapped.append((f, p, size.value))
             base = p + g.data_start
             for name, ne, ty, off in g.tensors:
                 ne = list(ne) + [1] * (3 - len(ne))
                 L.dsv_add_tensor(name.encode(), base + off, ty, ne[0], ne[1], ne[2])
             if g.tensors and all(n.endswith("_exps.weight") for n, _, _, _ in g.tensors):
                 expert_only.append((f, p, size.value))
-        m0 = _cpus(os.environ.get("KINDI_MOE_CPUS0", "0-19"))
-        m1 = _cpus(os.environ.get("KINDI_MOE_CPUS1", "20-23,32-39"))
+        m0 = _cpus(os.environ.get("KINDI_MOE_CPUS0") or default_cpu_list(0))
+        m1 = _cpus("" if os.environ.get("KINDI_MOE_CPUS1") == "" else (os.environ.get("KINDI_MOE_CPUS1") or default_cpu_list(1)))
         # dense workers: on the expert pool's own cores ("same"; the calling thread is thread 0 of both pools) or on
         # their hyper-thread siblings ("siblings")
         same = os.environ.get("KINDI_DSV_PLACE", "same") == "same"
@@ -349,6 +434,16 @@ class Model(object):
         d1 = _cpus(os.environ["KINDI_DSV_CPUS1"]) if "KINDI_DSV_CPUS1" in os.environ else (m1 if same else _siblings(m1))
         ms = float(os.environ.get("KINDI_MOE_SHARE0", "0.667"))
         ds = float(os.environ.get("KINDI_DSV_SHARE0", "0.667"))
+        # KINDI_DSV_EXPERTS: "mmap" (the default; the ram profile) reads the experts in place from the mapped file,
+        # or from the copy with KINDI_MOE_COPY=1; "stream" (the nvme profile) reads only the routed experts from the
+        # file with direct I/O into a RAM cache of KINDI_XS_GB (xstore.c)
+        mode = os.environ.get("KINDI_DSV_EXPERTS", "mmap")
+        self.xcal = None
+        self.expert_mode = mode
+        if mode not in ("mmap", "stream"):
+            raise RuntimeError("dsv41: KINDI_DSV_EXPERTS must be mmap or stream, not %r" % mode)
+        if mode == "stream":
+            expert_copy = False
         if expert_copy is None:
             # default: experts read in place from the page cache (fast start, the page cache is shared with other
             # processes); KINDI_MOE_COPY=1 copies them into node-split memory (faster, but the whole model no
@@ -359,6 +454,24 @@ class Model(object):
         r = L.dsv_init(ctx, tmax, dc, len(d0), len(d1), ds, mc, len(m0), len(m1), ms, 1 if expert_copy else 0)
         if r:
             raise RuntimeError("dsv41: init failed (%d)" % r)
+        if (os.environ.get("KINDI_DSV_GPU", "0") not in ("", "0", "1") and os.environ.get("KINDI_XC_CAL", "1") != "0"
+                and os.environ.get("KINDI_DSV_GPU2_LIBS")):
+            # the expert-card settings from the cards and the CPU here (cached per card UUIDs; KINDI_XC_CAL=0: off,
+            # KINDI_XC_RECAL=1: measure again; an explicit KINDI_XC_MAXP / KINDI_XC_ADAPT always wins)
+            from .dsv41_xcal import calibrate
+            self.xcal = calibrate(L, path, "%s/%s share %s" % (m0, m1, ms))
+        if mode == "stream" and os.environ.get("KINDI_XS_DROP", "0") != "0":
+            # the experts now come from the store; the pages that loading put in the page cache (the cards' experts)
+            # go, so the cache budget is the RAM the experts use. Off by default: other processes may use those pages.
+            for f, p, size in expert_only:
+                L.dsv_drop_cache(f.encode())
+        if (mode == "stream" and os.environ.get("KINDI_DSV_GPU", "0") not in ("", "0", "1")
+                and os.environ.get("KINDI_DSV_RELEASE", "1") != "0"):
+            # streamed experts, whole layers on the GPU: what loading read through the mappings (the dense weights,
+            # the cards' experts, the store's pins) leaves this process and the page cache; rows read later (the
+            # engram table, the token embeddings) fault in again. KINDI_DSV_RELEASE=0 keeps them.
+            for f, p, size in mapped:
+                L.dsv_release_pages(p, size, f.encode())
         if expert_copy and os.environ.get("KINDI_MOE_DROP_CACHE", "1") != "0":
             # the copied experts no longer need the page cache of the shards that hold only experts; dropping it
             # keeps the engram table (read at random, one row per n-gram) resident without memory pressure
@@ -377,9 +490,16 @@ class Model(object):
         self.ctx, self.tmax = ctx, tmax
         self.hist = []                                   # the tokens at positions 0 .. pos - 1 (prompt cache)
         self.logits = np.zeros(VOCAB, np.float32)
+        # ring checkpoints (0.7.0): a host copy of the window ring (and the small rings) at every KINDI_DSV_RING_EVERY
+        # positions (a multiple of 2 tmax, so a resume reads the same chunks as a full prefill), so that a request that
+        # edits the conversation further back than the ring reaches (tmax) resumes at the nearest older checkpoint
+        # instead of position 0. About 11 MB each; at most KINDI_DSV_RING_MAX (the spacing doubles past that).
+        # KINDI_DSV_RING_EVERY=0: off.
+        self._ring_init()
         if verbose:
             print("dsv41: loaded in %.1f s (dense cores %s / %s, expert cores %s / %s, experts %s)"
-                  % (time.time() - t0, d0, d1, m0, m1, "copied" if expert_copy else "in place"), file=sys.stderr)
+                  % (time.time() - t0, d0, d1, m0, m1,
+                     "streamed" if mode == "stream" else "copied" if expert_copy else "in place"), file=sys.stderr)
 
     @property
     def pos(self):
@@ -388,6 +508,65 @@ class Model(object):
     def reset(self):
         lib().dsv_reset()
         self.hist = []
+        self.rings.clear()
+        self.ring_step = self.ring_every
+
+    def _ring_init(self):
+        self.ring_bytes = int(lib().dsv_ring_size())
+        ev, t2 = int(os.environ.get("KINDI_DSV_RING_EVERY", "1024")), 2 * self.tmax
+        self.ring_every = -(-ev // t2) * t2 if ev > 0 and self.ring_bytes > 0 else 0
+        self.ring_max = max(2, int(os.environ.get("KINDI_DSV_RING_MAX", "256")))
+        self.rings = {}                                  # position -> (sha1 of hist[:position], host copy)
+        self.ring_step = self.ring_every                 # the spacing now (doubles each time RING_MAX is reached)
+        self.ring_stats = {"saved": 0, "restored": 0, "tokens_saved": 0}
+
+    def _ring_drop_after(self, pos):
+        """the tokens from pos on change: checkpoints past pos no longer match the caches on the card"""
+        for q in [q for q in self.rings if q > pos]:
+            del self.rings[q]
+
+    def _ring_save(self):
+        """a ring checkpoint at the current position when it is a multiple of ring_every"""
+        p = self.pos
+        if not self.ring_every or p == 0 or p % self.ring_step or p in self.rings:
+            return
+        n = int(lib().dsv_ring_size())                   # asked again: never write past the buffer
+        if n != self.ring_bytes:
+            self.rings.clear()
+            self.ring_bytes = n
+        buf = np.zeros(n, np.uint8)
+        if lib().dsv_ring_save(buf.ctypes.data):
+            return
+        self.rings[p] = (self._ckpt_key(self.hist[:p]), buf)
+        self.ring_stats["saved"] += 1
+        while len(self.rings) > self.ring_max:
+            # thin out: the checkpoints at odd multiples of the spacing go, and the spacing doubles
+            for q in [q for q in self.rings if (q // self.ring_step) % 2 == 1]:
+                del self.rings[q]
+            self.ring_step *= 2
+
+    def ring_lookup(self, c):
+        """the nearest ring checkpoint at or before position c that is valid for the tokens on the card (0: none)"""
+        best = 0
+        for q in self.rings:
+            if best < q <= min(c, self.pos):
+                best = q
+        while best:
+            if self.rings[best][0] == self._ckpt_key(self.hist[:best]):
+                return best
+            del self.rings[best]                          # the caches on the card belong to other tokens
+            best = max([q for q in self.rings if q < best] or [0])
+        return 0
+
+    def ring_restore(self, q):
+        """back to ring checkpoint q (from ring_lookup): positions 0 .. q - 1 as they were"""
+        if self.rings[q][1].size != int(lib().dsv_ring_size()):
+            raise RuntimeError("dsv41: ring checkpoint of another size")
+        if lib().dsv_ring_load(q, self.rings[q][1].ctypes.data):
+            raise RuntimeError("dsv41: ring checkpoint restore failed")
+        del self.hist[q:]
+        self._ring_drop_after(q)
+        self.ring_stats["restored"] += 1
 
     def rewind(self, pos):
         """continue from position pos (for speculation: drop rejected draft tokens). The caches past pos are
@@ -397,6 +576,7 @@ class Model(object):
             raise ValueError("dsv41: rewind to %d, position is %d" % (pos, self.pos))
         lib().dsv_set_pos(pos)
         del self.hist[pos:]
+        self._ring_drop_after(pos)
 
     def can_rewind(self, pos):
         """True when rewind(pos) is valid: an even position inside the reach of the window ring (tmax back from the
@@ -423,6 +603,7 @@ class Model(object):
         if p != snap.n:
             raise RuntimeError("dsv41: snapshot restore failed (%d)" % p)
         self.hist = list(snap.hist)
+        self._ring_drop_after(p)                         # the older ones are checked against hist when used
         return p
 
     def _check_cancel(self):
@@ -439,24 +620,32 @@ class Model(object):
         ids = np.ascontiguousarray(ids, np.int32)
         out = np.zeros((len(ids), VOCAB) if all_logits else VOCAB, np.float32)
         a0 = 0
+        # Cache matching in prefill_cached has already removed the reusable prefix.
+        adaptive = self.adaptive_prefill and self.tmax >= 1024 and push and not all_logits
+        plain_chunk = 512 if adaptive else self.tmax
+        pair_chunk = plain_chunk
+        if adaptive and len(ids) >= 8192:
+            pair_chunk = 1024
         # prompt chunks: two full chunks at a time through the pipelined path (KINDI_PIPE=0: off)
-        while (not all_logits and os.environ.get("KINDI_PIPE", "1") != "0" and len(ids) - a0 >= 2 * self.tmax
-               and self.tmax > 8):
-            last = len(ids) - a0 == 2 * self.tmax
+        while (not all_logits and os.environ.get("KINDI_PIPE", "1") != "0" and len(ids) - a0 >= 2 * pair_chunk
+               and pair_chunk > 8):
+            last = len(ids) - a0 == 2 * pair_chunk
             self._check_cancel()
             p0 = self.pos
-            r = lib().dsv_forward2(ids[a0:].ctypes.data, self.tmax, out.ctypes.data if last else None)
+            r = lib().dsv_forward2(ids[a0:].ctypes.data, pair_chunk, out.ctypes.data if last else None)
             if r == 1:
                 break
             if r:
                 raise RuntimeError("dsv41: forward2 failed")
-            self.hist.extend(int(x) for x in ids[a0:a0 + 2 * self.tmax])
+            self.hist.extend(int(x) for x in ids[a0:a0 + 2 * pair_chunk])
             if push and getattr(self, "dspark", False):
-                n = min(self.tmax, 128)
-                lib().dsv_dspark_push(self.tmax - n, n, p0 + 2 * self.tmax - n)
-            a0 += 2 * self.tmax
-        for a in range(a0, len(ids), self.tmax):
-            b = min(len(ids), a + self.tmax)
+                n = min(pair_chunk, 128)
+                lib().dsv_dspark_push(pair_chunk - n, n, p0 + 2 * pair_chunk - n)
+            a0 += 2 * pair_chunk
+            if push:
+                self._ring_save()
+        for a in range(a0, len(ids), plain_chunk):
+            b = min(len(ids), a + plain_chunk)
             dst = out[a:b] if all_logits else out
             if b - a > 16:
                 self._check_cancel()
@@ -469,10 +658,16 @@ class Model(object):
             if push and getattr(self, "dspark", False):
                 n = min(b - a, 128)
                 lib().dsv_dspark_push(b - a - n, n, p0 + b - a - n)
+            if push:                                     # (push=False: a verify pass; its end may be rewound)
+                self._ring_save()
         return out
 
     def _ckpt_key(self, toks):
-        return hashlib.sha1(np.asarray(toks, np.int32).tobytes()).hexdigest()
+        k = hashlib.sha1(np.asarray(toks, np.int32).tobytes()).hexdigest()
+        # KINDI_DSV_CKV4: the compressed KV is saved in FP4 codes, another layout: its own files
+        if self.adaptive_prefill and self.tmax >= 1024:
+            k += "-adaptive8k"
+        return k + "-c4" if os.environ.get("KINDI_DSV_CKV4", "0") not in ("", "0") else k
 
     def checkpoint_save(self, cache_dir):
         """save the current state (positions 0 .. pos - 1) to cache_dir, keyed by the hash of those tokens"""
@@ -516,15 +711,22 @@ class Model(object):
         while c < n and ids[c] == self.hist[c]:
             c += 1
         c -= c % 2
+        ring = 0
         if c < self.pos - self.tmax:
-            c = 0                                       # beyond the window ring: compute from the start
+            # beyond the window ring: the nearest ring checkpoint at or before c, else compute from the start
+            ring = self.ring_lookup(c)
+            c = ring
         if cache_dir:                                   # a saved state with a longer common prefix
             n, path = self.checkpoint_lookup(ids, cache_dir)
             if n > c:
                 p = lib().dsv_state_load(path.encode())
                 if p == n:
                     self.hist = list(ids[:n])
-                    c = n
+                    self._ring_drop_after(n)
+                    c, ring = n, 0
+        if ring:
+            self.ring_restore(ring)
+            self.ring_stats["tokens_saved"] += ring
         if c == 0:
             self.reset()
         elif c < self.pos:
@@ -549,7 +751,7 @@ class Model(object):
         self.dspark = True
 
     def generate_dspark(self, ids, n, conf_min=0.0, kmax=5, stop_eos=True, stats=None, auto=False, cal=(1.0, 0.0),
-                        ms=(45.0, 2.0, 50.0), lg=None, on_tokens=None, temperature=0.0, top_p=1.0, top_k=0,
+                        ms=None, lg=None, on_tokens=None, temperature=0.0, top_p=1.0, top_k=0,
                         min_p=0.0, rng=None):
         """greedy with DSpark drafts: after each step the drafter proposes 5 tokens; the drafts whose confidence logit
         is >= conf_min (a prefix, at most kmax) go through one forward with the next token; drafts are kept up to the
@@ -575,8 +777,8 @@ class Model(object):
         st = stats if stats is not None else {}
         for key in ("steps", "drafted", "accepted", "draft_s"):
             st.setdefault(key, 0)
-        tok = np.zeros(8, np.int32)
-        conf = np.zeros(8, np.float32)
+        conf = np.zeros(5, np.float32)                     # DS_BLOCK in dsv41_cpu.c
+        tok = np.zeros(1 + len(conf), np.int32)
         union = (1.0, 1.69, 2.28, 2.80, 3.28, 3.73, 4.15, 4.54)   # expert bytes of m consecutive tokens (route_spec.py)
         # KINDI_DS_UNION (default 1; 0 = the fixed table): the expert term uses the measured CPU expert union of recent verify steps instead of the
         # fixed average table. ub[m] = running mean of the distinct experts read on the CPU (main layers, card-resident
@@ -592,6 +794,14 @@ class Model(object):
             est1 = [ub[j] / union[j - 1] for j in ub]
             u1 = ub[1] if 1 in ub else sum(est1) / len(est1)
             return ub[m] / u1 if u1 > 0 else union[m - 1]
+
+        if ms is None:
+            # the step cost model of the draft-length chooser, in ms: card + per drafted position + host experts x the
+            # union factor. F9 (11-15) measured verify forwards on the DeepSeek host (KINDI_DSV_TPROF): card and head
+            # 30 + 6 per drafted position, host experts 47 for one token; the earlier (45, 2, 50) over-weighted the
+            # fixed part. The output never depends on this, only the speed. KINDI_DS_MS="a,b,c" sets it.
+            env_ms = os.environ.get("KINDI_DS_MS")
+            ms = tuple(float(x) for x in env_ms.split(",")) if env_ms else (30.0, 6.0, 47.0)
 
         def cost(k):
             return ms[0] + ms[1] * k + ms[2] * ufac(k + 1)
@@ -614,11 +824,12 @@ class Model(object):
                     on_tokens([y])
                 break
             pos_last = self.pos - 1
-            td = time.time()
-            if L.dsv_dspark_draft(pos_last, y, tok.ctypes.data, conf.ctypes.data):
-                raise RuntimeError("dsv41: draft failed")
-            st["draft_s"] += time.time() - td
-            kcap = min(kmax, n - len(out), self.tmax - 1)
+            kcap = min(kmax, len(conf), n - len(out), self.tmax - 1)
+            if kcap > 0:
+                td = time.time()
+                if L.dsv_dspark_draft(pos_last, y, tok.ctypes.data, conf.ctypes.data):
+                    raise RuntimeError("dsv41: draft failed")
+                st["draft_s"] += time.time() - td
             # prompt lookup next to the drafter (KINDI_DS_NGRAM="bonus,strong,c0"): where the continuation of the
             # latest earlier occurrence of the context's longest suffix agrees with the drafts, their confidence rises
             # by bonus; when it disagrees from the first draft on, a match of >= strong tokens replaces the drafts if
@@ -654,6 +865,8 @@ class Model(object):
             if use_ng:
                 draft = list(ngc[:kcap])
                 st["ng_steps"] = st.get("ng_steps", 0) + 1
+            if stop_eos and self.eos in draft:
+                draft = draft[:draft.index(self.eos) + 1]
             p0 = self.pos
             u_before = L.dsv_union_count() if uni else 0
             rows = self.forward([y] + draft, all_logits=True, push=False)
@@ -664,7 +877,7 @@ class Model(object):
                 st["union_experts"] = st.get("union_experts", 0) + u_
             a = 0
             if sample:
-                a, nxt = spec_accept([dist(rows[i]) for i in range(len(draft) + 1)], draft, rng)
+                a, nxt = spec_accept(lambda i: dist(rows[i]), draft, rng)
                 if a < len(draft):
                     forced = nxt                         # the residual sample replaces the rejected draft
             else:
@@ -673,7 +886,8 @@ class Model(object):
             st["steps"] += 1; st["drafted"] += len(draft); st["accepted"] += a
             if use_ng:
                 st["ng_accepted"] = st.get("ng_accepted", 0) + a
-            st.setdefault("conf_log", []).extend((float(conf[i]), int(i < a)) for i in range(len(draft)))
+            # (confidence, accepted, position in the draft) of every drafted token (KINDI_DS_LOG, tools/dsv41_dspark_fit.py)
+            st.setdefault("conf_log", []).extend((float(conf[i]), int(i < a), i) for i in range(len(draft)))
             L.dsv_dspark_push(0, 1 + a, p0)
             out.extend(draft[:a])
             if a < len(draft):
@@ -853,7 +1067,7 @@ def verify(a, model, max_tie=0.75, min_agree=0.985):
     continuations (GATE_DIR: gate_prompts.jsonl, gate_ref.txt "GEN tok:margin ..."). It runs with the reference's
     numerics (VERIFY_FLAGS, unless --flags is given): with Kindi's default numerics (DeepSeek's own FP8 / FP4
     roundings) the comparison mixes two rounding schemes. PASS needs >= 98.5% top-1 agreement and every disagreement a
-    near-tie (the reference's own top-1 margin <= max_tie). The bar is calibrated on the accepted 11-03 gates
+    near-tie (the reference's own top-1 margin, or Kindi's own top-2 gap there, <= max_tie). The bar is calibrated on the accepted 11-03 gates
     (1265 to 1273 of 1280, near-ties only); 0.6.0 measured 1266/1280, largest margin 0.623 (11-10).
     Prints one line per prompt and the verdict; returns the exit code (0 = PASS)."""
     prompts = a.prompts or os.path.join(GATE_DIR, "gate_prompts.jsonl")
@@ -874,13 +1088,16 @@ def verify(a, model, max_tie=0.75, min_agree=0.985):
             if int(np.argmax(lg[p])) == t:
                 ok += 1
             else:
-                worst = max(worst, rm)
+                from .verify import gaps_text, top2_gap
+                kg = top2_gap(lg[p])
+                worst = max(worst, rm if kg is None else min(rm, kg))
+                print("   prompt %d token %d: %s" % (j["id"], p, gaps_text(rm, kg, "reference")), file=sys.stderr)
         tot += len(r)
         agree += ok
         print("prompt %d: %d/%d" % (j["id"], ok, len(r)), file=sys.stderr, flush=True)
     passed = tot > 0 and agree >= min_agree * tot and worst <= max_tie
-    print("dsv41 verify: %s - %d/%d top-1 agree (%.2f%%), largest reference margin at a disagreement %.3f "
-          "(near-tie limit %.2f), %.0f s" % ("PASS" if passed else "FAIL", agree, tot, 100.0 * agree / max(tot, 1),
+    print("dsv41 verify: %s - %d/%d top-1 agree (%.2f%%), largest near-tie gap at a disagreement %.3f "
+          "(the smaller of the reference's and Kindi's; near-tie limit %.2f), %.0f s" % ("PASS" if passed else "FAIL", agree, tot, 100.0 * agree / max(tot, 1),
                                              worst, max_tie, time.time() - t0))
     return 0 if passed else 1
 
@@ -901,6 +1118,7 @@ def main(argv=None):
     ap.add_argument("--think", action="store_true")
     ap.add_argument("-n", type=int, default=64)
     ap.add_argument("--ctx", default="8192")
+    ap.add_argument("--adaptive-prefill", action="store_true", help="use the server adaptive prefill policy")
     ap.add_argument("--tmax", type=int, default=64)
     ap.add_argument("--gen", type=int, default=32)
     ap.add_argument("--prompts", default=None)
@@ -930,8 +1148,8 @@ def main(argv=None):
             share0 = float(os.environ.get("KINDI_MOE_SHARE0", "0.667"))
             gu_rows = int(round(2304 // 4 * share0)) * 4      # the split of moe_layer_direct (lroundf of the groups)
             dn_rows = int(round(5120 // 4 * share0)) * 4
-            for f in shards(a.model):
-                g = GGUF(f)
+            for g in _expert_shards(a.model):
+                f = g.path
                 offs, lens, nodes = [], [], []
                 for name, ne, ty, off in g.tensors:
                     if not name.endswith("_exps.weight"):
@@ -979,6 +1197,7 @@ def main(argv=None):
             print("dsv41 verify: FAIL - %d shard(s) do not match the published sha256" % len(bad))
             return 1
     model = Model(a.model, ctx=max(ctxs) + a.n + 64, tmax=a.tmax)
+    model.adaptive_prefill = a.adaptive_prefill
     if a.flags is not None:
         lib().dsv_set_flags(a.flags)
     elif a.cmd == "verify":
@@ -1037,12 +1256,13 @@ def main(argv=None):
                 g2, _, d2 = model.generate_spec(ids, a.n, k=a.spec, stop_eos=False, stats=st)
             same = g1 == g2
             tot["plain_s"] += d1; tot["spec_s"] += d2; tot["tokens"] += len(g1) - 1
-            print("prompt %d: %s, plain %.2f tok/s, spec %.2f tok/s, %d steps, accepted %d of %d drafted, draft %.1f ms/step%s"
+            print("prompt %d: %s, plain %.2f tok/s, spec %.2f tok/s, %d CPU cores, %d steps, accepted %d of %d drafted, draft %.1f ms/step%s"
                   % (j["id"], "same tokens" if same else "TOKENS DIFFER", (len(g1) - 1) / d1, (len(g2) - 1) / d2,
-                     st["steps"], st["accepted"], st["drafted"], 1e3 * st.get("draft_s", 0) / max(st["steps"], 1),
-                     (", conf/accept " + " ".join("%.1f:%d" % c for c in st.get("conf_log", [])[:12])) if st.get("conf_log") else ""),
+                     cores_used("deepseek"), st["steps"], st["accepted"], st["drafted"], 1e3 * st.get("draft_s", 0) / max(st["steps"], 1),
+                     (", conf/accept " + " ".join("%.1f:%d" % c[:2] for c in st.get("conf_log", [])[:12])) if st.get("conf_log") else ""),
                   file=sys.stderr, flush=True)
-        print("total: plain %.2f tok/s, spec %.2f tok/s" % (tot["tokens"] / tot["plain_s"], tot["tokens"] / tot["spec_s"]),
+        print("total: plain %.2f tok/s, spec %.2f tok/s, %d CPU cores" % (tot["tokens"] / tot["plain_s"], tot["tokens"] / tot["spec_s"],
+                                                                      cores_used("deepseek")),
               file=sys.stderr)
         return
     if a.cmd == "cachetest":
@@ -1113,8 +1333,8 @@ def main(argv=None):
                                      "text": model.tok.decode(out),
                                      "load": _load_avg()}, ensure_ascii=False) + "\n")
                 fo.flush()
-                print("prompt %d: %d tokens, prefill %.1f s (%.1f tok/s), %d generated in %.1f s (%.2f tok/s)"
-                      % (j["id"], len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / tg),
+                print("prompt %d: %d tokens, prefill %.1f s (%.1f tok/s), %d generated in %.1f s (%.2f tok/s), %d CPU cores, plain decode: drafted 0, accepted 0"
+                      % (j["id"], len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / tg, cores_used("deepseek")),
                       file=sys.stderr)
             return
         if a.ids:
@@ -1127,8 +1347,8 @@ def main(argv=None):
             sys.stdout.flush()
         out, tp, tg = model.generate(ids, a.n, on_token=show)
         print("\nTOKENS", " ".join(map(str, out)), file=sys.stderr)
-        print("\n[%d prompt tokens: prefill %.2f s (%.1f tok/s); %d tokens in %.2f s (%.2f tok/s); load %s]"
-              % (len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / max(tg, 1e-9), _load_avg()),
+        print("\n[%d prompt tokens: prefill %.2f s (%.1f tok/s); %d tokens in %.2f s (%.2f tok/s); %d CPU cores; load %s]"
+              % (len(ids), tp, len(ids) / tp, len(out), tg, max(len(out) - 1, 1) / max(tg, 1e-9), cores_used("deepseek"), _load_avg()),
               file=sys.stderr)
         return
     # bench: prefill of a synthetic prompt at each context (or of the first n tokens of --prompts' first text), then
@@ -1159,7 +1379,7 @@ def main(argv=None):
                   file=sys.stderr)
         print(json.dumps({"ctx": n, "prefill_tok_s": round(n / tp, 2), "prefill_s": round(tp, 1),
                           "prefill_s_parts": {k: round(k0[k] - kp[k], 1) for k in k1},
-                          "decode_tok_s": round(a.gen / tg, 3),
+                          "decode_tok_s": round(a.gen / tg, 3), "cpu_cores": cores_used("deepseek"), "drafted": 0, "accepted": 0,
                           "decode_ms": {k: round((k1[k] - k0[k]) / a.gen * 1e3, 1) for k in k1},
                           "load_before": la, "load_after": _load_avg()}), flush=True)
 

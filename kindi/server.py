@@ -1,4 +1,4 @@
-"""Kindi OpenAI-compatible server.\n\n  GET  /health                 status, live progress of the request being served, GPU memory\n  GET  /v1/models              the model and its real context (context_length, max_model_len, meta.n_ctx)\n  POST /v1/chat/completions    messages (+ tools) -> answer; stream=true for SSE; tool calls as OpenAI tool_calls;\n                               dry_run=true -> the exact prompt_tokens, no generation\n  POST /v1/tokenize            {"content": text} or {"messages": [...], "tools": [...]} -> count, tokens\n  POST /v1/detokenize          {"tokens": [...]} -> text\n\nA prompt that does not fit is an HTTP 400 (code context_length_exceeded, OpenAI's wording) before the request waits\nfor the engine. A stream gets an SSE comment ": kindi progress {...}" every KINDI_KEEPALIVE_S (10) seconds while\nnothing else goes out; kindi_keepalive=true gives a non-streaming request spaces before its JSON. After each answer\nthe end-of-turn state is saved to disk in the background (turn_save, see cache.Turns).\n\nOne request at a time (one engine on one GPU); concurrent requests queue. Thinking is off unless the request sets\nchat_template_kwargs.enable_thinking (or top-level enable_thinking); a stream then carries the thinking as\ndelta.reasoning_content. thinking_budget_tokens (or thinking_budget) caps it: at the budget the server closes the\nthinking itself and the model goes on to answer. temperature 0 = greedy (token-exact with llama.cpp in the exact head\nmode)."""
+"""Kindi OpenAI-compatible server.\n\n  GET  /health                 status, live progress of the request being served, GPU memory\n  GET  /v1/models              the model and its real context (context_length, max_model_len, meta.n_ctx)\n  POST /v1/chat/completions    messages (+ tools) -> answer; stream=true for SSE; tool calls as OpenAI tool_calls;\n                               dry_run=true -> the exact prompt_tokens, no generation\n  POST /v1/tokenize            {"content": text} or {"messages": [...], "tools": [...]} -> count, tokens\n  POST /v1/detokenize          {"tokens": [...]} -> text\n  POST /v1/messages            the Anthropic Messages API on the same chat path (tools, thinking, streaming);\n                               /v1/messages/count_tokens counts the prompt (kindi/anthropic.py)\n  POST /v1/responses           the OpenAI Responses API on the same chat path (stateless; streaming supported)\n  GET  /sessions               chat sessions from state_dir/sessions (?status=&tag= filters); host-only\n  POST /sessions               create a session ({\"title\": ..., \"messages\": [{\"role\": ..., \"content\": ...}], ...})\n  GET  /sessions/<id>          one session with its messages; /sessions/<id>/export is raw markdown\n  POST /sessions/<id>/status   move a session through triage ({\"status\": \"open\"|\"needs-review\"|\"resolved\"})\n  POST /sessions/<id>/tags     add a tag ({\"tag\": \"...\"}); /sessions/<id>/read clears unread\n\nA prompt that does not fit is an HTTP 400 (code context_length_exceeded, OpenAI's wording) before the request waits\nfor the engine. A stream gets an SSE comment ": kindi progress {...}" every KINDI_KEEPALIVE_S (10) seconds while\nnothing else goes out; kindi_keepalive=true gives a non-streaming request spaces before its JSON. After each answer\nthe end-of-turn state is saved to disk in the background (turn_save, see cache.Turns).\n\nOne request at a time (one engine on one GPU); concurrent requests queue. Thinking is off unless the request sets\nchat_template_kwargs.enable_thinking (or top-level enable_thinking); a stream then carries the thinking as\ndelta.reasoning_content. thinking_budget_tokens (or thinking_budget) caps it: at the budget the server closes the\nthinking itself and the model goes on to answer. temperature 0 = greedy (token-exact with llama.cpp in the exact head\nmode)."""
 import asyncio
 import codecs
 import concurrent.futures
@@ -10,9 +10,12 @@ import uuid
 
 import numpy as np
 
-from . import COMMIT, __version__, chat
+from . import COMMIT, __version__, apierr, chat
+from .api import responses as responses_api
 from .cache import Cancelled, Runner
+from .constrained import STRUCTURED_TYPES, is_structured
 from .engine import EOS
+from .oai import RequestError
 from .sampling import Sampler
 
 
@@ -33,6 +36,97 @@ class ContextOverflow(OverflowError):
         OverflowError.__init__(self, "This model's maximum context length is %d tokens. However, your messages "
                                "resulted in %d tokens (%d are needed for the reply to start). Please reduce the length "
                                "of the messages." % (self.ctx, self.n, self.n + reserve))
+
+
+def _response_format_schema(response_format):
+    """The JSON schema inside a json_schema response_format, or None.
+
+    Accepts the OpenAI wrapper {"type": "json_schema", "json_schema": {"name": ...,
+    "schema": {...}}} and the bare {"schema": {...}} shape; a json_schema payload
+    whose keys are not the wrapper is taken as the schema itself.
+    """
+    js = response_format.get("json_schema")
+    if not isinstance(js, dict):
+        return None
+    if isinstance(js.get("schema"), dict):
+        return js["schema"]
+    if set(js) <= {"schema", "name", "strict"}:
+        return None
+    return js
+
+
+def _response_format_grammar(response_format, req=None):
+    """Build the decode grammar for a response_format (validation compiled it already)."""
+    parked = req.get("_grammar") if isinstance(req, dict) else None
+    if parked is not None:
+        return parked
+    from .jsongrammar import grammar_from_schema, json_object_grammar
+
+    if response_format.get("type") == "json_object":
+        return json_object_grammar()
+    if response_format.get("type") == "grammar":
+        from .gbnf import Grammar
+
+        return Grammar.from_string(response_format.get("grammar") or "")
+    return grammar_from_schema(_response_format_schema(response_format))
+
+
+def _oai_check(req, can_force):
+    """oai.check without its response_format refusal: this server constrains that field itself."""
+    from . import oai
+    return oai.check({k: v for k, v in req.items() if k != "response_format"}, can_force=can_force)
+
+
+def _validate_response_format(req):
+    """Validate the request-level response_format contract before the engine runs.
+
+    The grammar is compiled here and parked on the request, so generation reuses the
+    automaton instead of paying for the same compilation twice. A refusal is a 400
+    naming response_format; it never reaches the prompt cache.
+    """
+    response_format = req.get("response_format")
+    if response_format is None:
+        return
+    if os.environ.get("KINDI_RESPONSE_FORMAT", "") == "ignore":
+        req.pop("response_format")          # the documented switch for clients that always send the field
+        return
+    if not isinstance(response_format, dict):
+        raise RequestError("response_format must be an object", param="response_format")
+    rtype = response_format.get("type")
+    if not isinstance(rtype, str):
+        raise RequestError("response_format.type must be a string", param="response_format")
+    if rtype == "text":
+        return
+    if rtype not in STRUCTURED_TYPES:
+        raise RequestError(
+            "structured output (response_format type %r) is not supported; use text, "
+            "json_object, json_schema or grammar" % rtype, param="response_format")
+    if req.get("tools"):
+        raise RequestError("tools are not supported together with structured output",
+                           param="response_format")
+    if rtype == "grammar":
+        grammar_text = response_format.get("grammar")
+        if not isinstance(grammar_text, str) or not grammar_text.strip():
+            raise RequestError(
+                "a grammar response_format needs a non-empty \"grammar\" string (GBNF)",
+                param="response_format")
+        from .gbnf import Grammar
+
+        try:
+            req["_grammar"] = Grammar.from_string(grammar_text)
+        except ValueError as e:
+            raise RequestError("invalid grammar: %s" % e, param="response_format")
+    elif rtype == "json_schema":
+        schema = _response_format_schema(response_format)
+        if schema is None:
+            raise RequestError("json_schema must be an object with a \"schema\" object",
+                               param="response_format")
+        from .jsongrammar import grammar_from_schema
+
+        try:
+            req["_grammar"] = grammar_from_schema(schema)
+        except ValueError as e:
+            raise RequestError("invalid JSON schema: %s" % e, param="response_format")
 
 
 def _looping(gen, min_span=240):
@@ -90,10 +184,29 @@ class Kindi(object):
             self.variant = "nanbeige"
             self.nanbeige = NanbeigeBackend(man, cfg, log=log)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_kq":            # BPE models on the Nanbeige kernels (MiniCPM5, LFM3)
+            from .kq_gen import KQBackend
+            self.variant = "kq"
+            self.nanbeige = KQBackend(man, cfg, log=log)          # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_qwen4exp":      # Qwen3.8-Flash-Next (the qwen4exp card engine)
+            from .qwen4exp_cli import check_shards
+            check_shards(man)
+            from .fingerprint import fast_path_gate
+            fast_path_gate(man, log=log)         # a file without a reference that is not verified: the exact path
+            from .qwen4exp_gen import FlashNextBackend
+            self.variant = "flashnext"
+            self.nanbeige = FlashNextBackend(man, cfg, log=log)   # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_lightning":     # Nemotron-H MoE GGUF (Nemotron 3.5 Lightning 30B-A3B)
             from .lightning_gen import LightningBackend
             self.variant = "lightning"
             self.nanbeige = LightningBackend(man, cfg, log=log)   # (the same backend interface as Nanbeige's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_inkling2":      # Inkling 2 Mini (looped MoE; kindi/inkling2.py)
+            from .inkling2_gen import InklingBackend
+            self.variant = "inkling2"
+            self.nanbeige = InklingBackend(man, cfg, log=log)     # (the same backend interface as Lightning's)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif self.native:
             from .gemma4 import Engine as NativeEngine
@@ -115,13 +228,78 @@ class Kindi(object):
             cl_path = os.path.join(pack, "head_clusters.npz")
             if os.path.exists(cl_path):
                 clusters = dict(np.load(cl_path))
-            self.eng = make_engine(pack, ctx=cfg["ctx"], clusters=clusters, log=log)
+            from . import lora as _lora
+            self.eng = make_engine(pack, ctx=cfg["ctx"], clusters=clusters, log=log,
+                                   lora=_lora.resolve(cfg.get("lora", ""), pack, log=log))
             self.tok = Tok(self.eng.vocab, os.path.join(pack, "merges.txt"))
             self.runner = Runner(self.eng, cfg, self.pack_id, log, progress=self.busy)
             self.sample = Sampler(self.eng)
+        # The dense and Gemma 4 paths implement constrained sampling. Lightning and Nanbeige
+        # still need a token filter in their backend adapters; until then the route refuses
+        # structured output for them instead of silently returning unconstrained text.
+        self.supports_json_grammar = self.variant in ("qwen35", "bonsai27", "gemma4")
         self.lock = threading.RLock()        # reentrant: a background request runs waiting chat requests inside its own turn
         self.stats = {"requests": 0, "prompt_tokens": 0, "cached_tokens": 0, "completion_tokens": 0}
         self.t0 = time.time()
+        self.slot_views = None
+        if getattr(self.eng, "slots", None) is not None:
+            self._make_slots(cfg, log)
+
+    # ------------------------------------------------------------------ decode slots (F7, kindi/slots.py)
+    def _make_slots(self, cfg, log):
+        """one view of this server per slot: its own engine facade, prompt cache, progress and lock; the views share
+        the stats. A request takes a free view (acquire) and runs generate on it."""
+        import copy
+        from .slots import Batcher, Slot
+        from .cache import _ram_bytes
+        ss = self.eng.slots
+        self.batcher = Batcher(ss)
+        c2 = dict(cfg)
+        budget = int(cfg.get("checkpoint_budget_mb") or 0) or _ram_bytes() // 5 // 2 ** 20
+        c2["checkpoint_budget_mb"] = max(64, budget // ss.n)
+        views = []
+        for k in range(ss.n):
+            v = copy.copy(self)
+            v.slot, v.slot_views = k, None
+            v.eng = Slot(ss, self.batcher, k)
+            v.busy = {"active": False, "phase": "", "prompt_tokens": 0, "cached": 0, "read": 0, "generated": 0,
+                      "started": 0.0}
+            v.runner = Runner(v.eng, c2, self.pack_id, log, progress=v.busy)
+            v.sample = Sampler(v.eng)
+            v.lock = threading.RLock()
+            v.last_used = 0.0
+            views.append(v)
+        self.slot_views, self.slot_free = views, list(views)
+        self.slot_cv = threading.Condition()
+        log("decode slots: %d requests at a time; drafting (KINDI_SPEC, the MTP head, DSpine) is off with slots" % ss.n)
+
+    def acquire(self, req):
+        """the view a request runs on: this server (one slot), or a free slot; the slot that served the same
+        conversation (session) last is preferred, since its prompt cache holds it, then the lowest free slot"""
+        if getattr(self, "slot_views", None) is None:
+            return self
+        session = req.get("_kindi_session") or req.get("kindi_session") or req.get("user")
+        with self.slot_cv:
+            while not self.slot_free:
+                self.slot_cv.wait()
+            pick = None
+            if session:
+                pick = next((v for v in self.slot_free if v.runner.session == session), None)
+            if pick is None:
+                # the lowest free slot: a batched pass covers slots 0 .. the highest writing one, so low slots keep
+                # the passes small
+                pick = min(self.slot_free, key=lambda v: v.slot)
+            self.slot_free.remove(pick)
+            return pick
+
+    def release(self, v):
+        if v is self:
+            return
+        v.eng.release()
+        with self.slot_cv:
+            v.last_used = time.time()
+            self.slot_free.append(v)
+            self.slot_cv.notify()
 
     def head_mode(self):
         """exact | fast: the state file (written by `kindi head`) wins over the config."""
@@ -140,13 +318,13 @@ class Kindi(object):
             return "exact"
         return m
 
-    def _pick(self, nxt, temperature, top_p, top_k, rng, min_p=0.0, penalty=None):
+    def _pick(self, nxt, temperature, top_p, top_k, rng, min_p=0.0, penalty=None, allowed=None):
         """the next token: already drawn by speculative sampling, or sampled now"""
         ps = getattr(self.eng, "spec_presampled", None)
         if ps is not None:
             self.eng.spec_presampled = None
             return ps
-        return self.sample(nxt, temperature, top_p, top_k, rng, min_p, penalty)
+        return self.sample(nxt, temperature, top_p, top_k, rng, min_p, penalty, allowed=allowed)
 
     def _g4_text(self,token):
         return self.tok.decode_bytes(token).decode("utf-8","replace")
@@ -167,17 +345,40 @@ class Kindi(object):
                 return Sampler._pick(cand,sc,temperature,top_p,top_k,rng)
         return int(self.cp.argmax(logits).item())
 
+    def _g4_json_token(self,logits,grammar,gstate,temperature,top_p,top_k,rng):
+        """The next token inside a structured-output reply: the best grammar-legal one,
+        from the full vocabulary, so the finished reply parses against the schema by
+        construction (the same allowed-set rule as the dense path)."""
+        if not hasattr(self,"_grammar_texts"):
+            self._grammar_texts=[self.tok.decode_bytes(i).decode("utf-8","replace") for i in range(len(self.tok.tokens))]
+        allowed=grammar.vocab_allowed(gstate,self._grammar_texts)
+        if grammar.done(gstate):
+            allowed=np.concatenate([allowed,np.array(sorted(self.tok.stop_ids),dtype=np.int64)])
+        if allowed.size==0:
+            raise RuntimeError("structured-output grammar allowed no token")
+        scores=self.cp.asnumpy(logits)[allowed]
+        if temperature<=0: return int(allowed[int(np.argmax(scores))])
+        return Sampler._pick(allowed,scores.astype(np.float64),temperature,top_p,top_k,rng)
+
     def _generate_gemma(self,req,cancel=None):
         from .gemma4_chat import render as render_gemma
         from . import gemma4_tools
         cfg=self.cfg; messages=gemma4_tools.prepare_messages(req.get("messages") or [])
-        tools=req.get("tools") or None
-        if req.get("tool_choice")=="none": tools=None
+        from . import oai
+        tools,_=_oai_check(req,can_force=False)       # #38: a forced call or a JSON schema gets a 400, not free text
         kw=dict(req.get("chat_template_kwargs") or {})
         kw["enable_thinking"]=bool(kw.get("enable_thinking",req.get("enable_thinking",False)))
         kw["conversational_mode"]=bool(kw.get("conversational_mode",False))
+        if is_structured(req.get("response_format") or {}):
+            kw["enable_thinking"]=False       # a structured reply is the whole reply
         prompt=render_gemma(self.model_path,messages,tools,kw,True)
-        thinking_open=prompt.endswith(gemma4_tools.THINK_OPEN+"thought\n")   # after a tool response, thinking on
+        jgrammar=jstate=None
+        rf=req.get("response_format") or {}
+        if is_structured(rf):
+            jgrammar=_response_format_grammar(rf, req); jstate=jgrammar.start()
+            thinking_open=False     # a structured reply is the whole reply: it never enters a thought channel
+        else:
+            thinking_open=prompt.endswith(gemma4_tools.THINK_OPEN+"thought\n")   # after a tool response, thinking on
         sorter=gemma4_tools.Stream(thinking_open)
         ids=self.tok.encode(prompt)
         if not ids: raise ValueError("Gemma 4 chat template produced an empty prompt")
@@ -233,7 +434,9 @@ class Kindi(object):
             for n in range(max_new):
                 if cancel is not None and cancel.is_set():
                     finish="stop"; break
-                if gst is not None:
+                if jgrammar is not None:
+                    token=self._g4_json_token(logits,jgrammar,jstate,temperature,top_p,top_k,rng)
+                elif gst is not None:
                     token=self._g4_call_token(logits,grammar,gst,temperature,top_p,top_k,rng)
                 elif temperature<=0:
                     token=int(self.cp.argmax(logits).item())
@@ -262,6 +465,11 @@ class Kindi(object):
                     logits=self.eng.forward(token,len(ids)+n); self.g4cache.append(token)
                 piece=decoder.decode(self.tok.decode_bytes(token))
                 text+=piece
+                if jgrammar is not None:
+                    advanced=jgrammar.advance(jstate,self._g4_text(token))
+                    if advanced is None:
+                        raise RuntimeError("structured-output grammar rejected a token it had allowed")
+                    jstate=advanced
                 hit=next((x for x in stop if x and x in text),None)
                 if hit:
                     text=text[:text.index(hit)]; finish="stop"; break
@@ -303,10 +511,34 @@ class Kindi(object):
           "timing":{"prompt_s":round(prompt_done-started,2),"prompt_new_tokens":len(ids),
                     "gen_s":round(elapsed,2),"gen_tok_s":round(len(generated)/elapsed,2)}}
 
+    def check_adapter(self, req):
+        """a request's LoRA adapter (Flash-Next / A3B backend): ValueError (HTTP 400) for an unknown one"""
+        f = getattr(self.nanbeige, "adapter_for", None)
+        if f is not None:
+            f(req)
+        elif req.get("adapter") not in (None, "base", "none"):
+            raise ValueError("adapter %r: this model's engine has no per-request adapters" % req.get("adapter"))
+
+    def adapters(self):
+        bank = getattr(self.nanbeige, "lora", None)
+        if bank is None:
+            return None
+        return {"loaded": bank.names(), "active": bank.active, "scale": bank.active_scale,
+                "default": self.nanbeige.lora_default[0]}
+
     def check_prompt(self, req):
         """Renders and counts the prompt of a request without the GPU or the lock, and returns its token ids. Raises
         ContextOverflow (the prompt does not fit the context) or ValueError (the prompt is not valid), so that a
-        request gets an HTTP 400 at once: before the first byte of a stream, and before it waits for the engine."""
+        request gets an HTTP 400 at once: before the first byte of a stream, and before it waits for the engine.
+        A backend (Flash-Next, Lightning, Nanbeige, Inkling) keeps per-request state in its generate(), so its check
+        waits for the engine lock: a second request (opencode's title request beside its main one) then waits
+        for the first instead of breaking it."""
+        if self.nanbeige is not None:
+            with self.lock:
+                return self._check_prompt(req)
+        return self._check_prompt(req)
+
+    def _check_prompt(self, req):
         g = self.generate(dict(req, _kindi_check=True))
         try:
             while True:
@@ -331,8 +563,8 @@ class Kindi(object):
         """after a request has been answered, on the engine thread: queue the end-of-turn state for disk.
         locked: the caller holds self.lock already (the stream generator)."""
         r = getattr(self, "runner", None)
-        if r is None or not hasattr(r, "turn_end"):
-            return
+        if r is None or not hasattr(r, "turn_end") or getattr(self, "slot_views", None):
+            return                                   # (decode slots: each slot saves its turn before it is freed)
         if locked:
             r.turn_end()
         else:
@@ -344,7 +576,9 @@ class Kindi(object):
         drafts and how many were accepted"""
         last = getattr(self, "last_spec", None)
         out = {"enabled": False, "method": None, "drafter": None, "last": None}
-        if self.nanbeige is not None:
+        if self.nanbeige is not None and hasattr(self.nanbeige, "drafting"):
+            out.update(self.nanbeige.drafting())
+        elif self.nanbeige is not None:
             m = [n for n, on in (("lookup", int(self.cfg.get("lookup") or 0) > 0),
                                  ("mtp", bool(self.cfg.get("mtp_head")))) if on]
             out.update(enabled=bool(m), method="+".join(m) or None)
@@ -361,6 +595,13 @@ class Kindi(object):
 
     def progress(self):
         """the request being served: phase, tokens reused, read and to read, generated"""
+        if getattr(self, "slot_views", None):
+            act = [v for v in self.slot_views if v.busy["active"]]
+            if not act:
+                return None
+            p = act[0].progress()
+            p["slots_busy"] = len(act)
+            return p
         b = self.busy
         if not b["active"]:
             return None
@@ -375,12 +616,25 @@ class Kindi(object):
             return (yield from self.nanbeige.generate(self, req, cancel))
         if self.native:
             return (yield from self._generate_gemma(req, cancel))
+        grammar = None
+        gstate = None
+        rf = req.get("response_format")
+        if is_structured(rf):
+            grammar = _response_format_grammar(rf, req)
+            gstate = grammar.start()
+            if not hasattr(self, "_grammar_texts"):
+                self._grammar_texts = [self.tok.decode_bytes(i).decode("utf-8", "replace")
+                                        for i in range(len(self.tok.vocab))]
         cfg = self.cfg
         messages = req.get("messages") or []
-        tools = req.get("tools") or None
-        if req.get("tool_choice") == "none":
-            tools = None
+        from . import oai
+        tools, force = _oai_check(req, can_force=True)   # #38: tool_choice and response_format are honoured or refused
         think = bool((req.get("chat_template_kwargs") or {}).get("enable_thinking", req.get("enable_thinking", False)))
+        if force is not None:
+            think = False                                # a forced call is the whole reply: no thinking block first
+        forced = oai.forced_call_prefix(force) if force is not None else ""
+        if grammar is not None:
+            think = False                                # a structured reply is the whole reply
         budget = req.get("thinking_budget_tokens") or req.get("thinking_budget") or cfg.get("thinking_budget") or 0
         budget = int(budget) if think else 0
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
@@ -402,7 +656,7 @@ class Kindi(object):
         body, gp = chat.render(messages, tools, think, variant=self.variant, reasoning_effort=effort,
                                preserve_thinking=kw.get("preserve_thinking"))
         Tb = self.tok.encode(body)
-        T = Tb + self.tok.encode(gp)
+        T = Tb + self.tok.encode(gp + forced)             # a forced call: the reply starts with the call's opening
         ctx = self.eng.ctx
         if len(T) + 1 >= ctx:
             raise ContextOverflow(len(T), ctx)
@@ -434,12 +688,14 @@ class Kindi(object):
         self.busy["phase"] = "generating"
         pen = rp != 1.0 and rlast != 0
         if hasattr(self.eng, "spec_begin"):
-            if pen:                                            # the speculative paths do not apply it: no drafts
+            if pen or grammar is not None:                     # the speculative paths do not apply these: no drafts
                 self.eng.spec_begin(False)
             else:                                              # speculative decoding (KINDI_SPEC), min-p included
                 self.eng.spec_begin(temperature <= 0, temperature, top_p, top_k, rng, min_p)
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
-        text, gen, finish = "", [], "length"
+        text, gen, finish = forced, [], "length"
+        if forced:
+            yield "text", forced                          # so a stream holds the call back as it does for a written one
         # while thinking, pieces go out as ("reasoning", ...) - the last 8 characters are held back in case they are
         # the start of "</think>"; after it, as ("text", ...)
         st = {"think": think, "sent": 0, "forced": False, "lead": think}
@@ -467,7 +723,12 @@ class Kindi(object):
 
         # repeat_penalty: over the last repeat_last_n tokens of the prompt and the reply (-1: all of them)
         recent = lambda: (rp, set((T + gen)[-rlast:] if rlast > 0 else T + gen)) if pen else None  # noqa: E731
-        tok = self.sample(nxt, temperature, top_p, top_k, rng, min_p, recent())
+        allowed = None
+        if grammar is not None:
+            allowed = grammar.vocab_allowed(gstate, self._grammar_texts)
+            if grammar.done(gstate):
+                allowed = np.concatenate([allowed, np.array(EOS, dtype=np.int64)])
+        tok = self.sample(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
         try:
             while True:
                 if cancel is not None and cancel.is_set():
@@ -480,6 +741,12 @@ class Kindi(object):
                 self.busy["generated"] = len(gen)
                 piece = dec.decode(self.tok.decode_bytes(tok))
                 text += piece
+                if grammar is not None:
+                    advanced = grammar.advance(gstate, piece)
+                    if advanced is None:
+                        raise RuntimeError(
+                            "constrained grammar rejected token %r it had allowed" % piece)
+                    gstate = advanced
                 hit = None if st["think"] else next((s for s in stops if s and s in text), None)
                 if hit:
                     text = text[:text.index(hit)]
@@ -508,7 +775,12 @@ class Kindi(object):
                         for item in route(piece):
                             yield item
                         nxt = self.runner.step(ft)
-                tok = self._pick(nxt, temperature, top_p, top_k, rng, min_p, recent())
+                allowed = None
+                if grammar is not None:
+                    allowed = grammar.vocab_allowed(gstate, self._grammar_texts)
+                    if grammar.done(gstate):
+                        allowed = np.concatenate([allowed, np.array(EOS, dtype=np.int64)])
+                tok = self._pick(nxt, temperature, top_p, top_k, rng, min_p, recent(), allowed=allowed)
         finally:
             sp = self.eng.spec_end() if hasattr(self.eng, "spec_end") else None
             self.busy["active"] = False
@@ -640,15 +912,48 @@ class _Yield(object):
         self.cancel.set()
 
 
+# the speeds of the last finished request, for /health (Kindi Monitor and Bridge read them)
+LAST = {}
+
+
+def _note_last(info, t0, t_first):
+    """the "done" info of a request -> LAST: prompt and write speeds. The engines that report "timing" give their
+    own; the others are timed here (from the start of the request to its first piece, then to its end)."""
+    now = time.time()
+    u = info.get("usage") or {}
+    tm = info.get("timing") or {}
+    n = int(u.get("completion_tokens") or 0)
+    new = int(tm.get("prompt_new_tokens", int(u.get("prompt_tokens") or 0) -
+                     int((u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)))
+    if tm:
+        ps, gs, wt = float(tm.get("prompt_s") or 0), float(tm.get("gen_s") or 0), float(tm.get("gen_tok_s") or 0)
+    else:
+        tf = t_first or now
+        ps, gs = max(0.0, tf - t0), max(0.0, now - tf)
+        wt = (n - 1) / gs if n > 1 and gs > 0 else 0.0
+    LAST.clear()
+    LAST.update(prompt_tokens=int(u.get("prompt_tokens") or 0), prompt_new=new, tokens=n,
+                prompt_s=round(ps, 3), write_s=round(gs, 3), prompt_tps=round(new / ps, 1) if ps > 0 and new > 0 else 0.0,
+                write_tps=round(wt, 2), finished=round(now, 1))
+
+
 def run_generate(K, req, cancel, prio):
     """K.generate with the priority classes: a background request that yields to chat requests runs them here, then
     starts again (from the prompt cache). Yields what K.generate yields."""
     while True:
-        c = _Yield(cancel, K) if prio >= PRIO_BACKGROUND else cancel
+        # (decode slots: requests do not wait for one another, so a background request does not yield)
+        c = _Yield(cancel, K) if prio >= PRIO_BACKGROUND and getattr(K, "slot", None) is None else cancel
         done = False
+        t0, t_first = time.time(), None
         for item in K.generate(req, c):
+            if t_first is None and item[0] in ("text", "reasoning"):
+                t_first = time.time()
             if item[0] == "done":
                 done = True
+                try:
+                    _note_last(item[1], t0, t_first)
+                except Exception:  # noqa: BLE001 - telemetry only
+                    pass
             yield item
         if done or cancel.is_set() or not getattr(c, "fired", False):
             return
@@ -661,10 +966,21 @@ def _after_engine_error(K, e):
     """An engine error other than a bad request. Drop the cache state (it may be half updated), and if the GPU
     context is broken (an illegal memory access is sticky in CUDA: every later call fails too), exit so that the
     container's restart policy brings the server back, in place of answering every request with an error."""
+    # every engine error reaches the journal (0.9.5: a CUDA out-of-memory went back to the client with no log line)
+    import traceback
+    oom = "out of memory" in str(e).lower() or type(e).__name__ == "OutOfMemoryError"
+    print("[kindi] engine error%s: %s: %s" % (" (CUDA out of memory)" if oom else "", type(e).__name__, e), flush=True)
+    print("".join(traceback.format_exception(type(e), e, e.__traceback__)[-6:]), flush=True)
     r = getattr(K, "runner", None)
     if r is not None:
         try:
             r.eng.reset(); r.tokens = []; r.ckpt.clear()
+        except Exception:
+            pass
+    fb = getattr(K, "nanbeige", None)            # the Flash-Next / Qwen backend keeps its prompt state on the card
+    if oom and fb is not None and hasattr(fb, "drop_state"):
+        try:
+            fb.drop_state()
         except Exception:
             pass
     if getattr(K, "cp", None) is None or os.environ.get("KINDI_DEVICE", "gpu") == "cpu":
@@ -686,38 +1002,117 @@ def _make_engine(cfg, log):
 
 def create_app(cfg, log=print):
     from fastapi import FastAPI, Request
-    from fastapi.responses import JSONResponse, StreamingResponse
+    from fastapi.responses import JSONResponse, Response, StreamingResponse
 
     K = GPU_THREAD.submit(_make_engine, cfg, log).result()
+    if getattr(K, "slot_views", None):
+        # decode slots: one engine thread per slot (and one for the turn saves); each thread makes its own cuBLAS
+        # handle at its first use (the tensor-core plans do not use cuBLAS)
+        globals()["GPU_THREAD"] = concurrent.futures.ThreadPoolExecutor(max_workers=len(K.slot_views) + 1,
+                                                                        thread_name_prefix="kindi-slot")
     model_id = cfg["model_name"]
     app = FastAPI(title="Kindi", version=__version__)
+    from .admission import Admission
+    adm = []                     # the middleware instance, for /health (Starlette builds it at the first request)
 
-    def _err(code, msg, typ="invalid_request_error"):
-        return JSONResponse({"error": {"message": msg, "type": typ, "code": typ}}, status_code=code)
+    class _Admission(Admission):
+        def __init__(self, app, **kw):        # starlette 0.19 (the CUDA image's fastapi 0.79.1) builds it as cls(app=app, ...)
+            Admission.__init__(self, app, **kw)
+            adm.append(self)
+    # PR #63: a cap on waiting requests, on the body size and (optional) on the rate per client
+    app.add_middleware(_Admission, queue_max=cfg.get("queue_max", 64), max_body_mb=cfg.get("max_body_mb", 32),
+                       rate_limit_per_min=cfg.get("rate_limit_per_min", 0),
+                       running=lambda: len(getattr(K, "slot_views", None) or ()) or 1)
+
+    def _err(code, msg, typ="invalid_request_error", param=None):
+        return JSONResponse(apierr.body(msg, typ, param=param), status_code=code)
+
+    # FastAPI's own errors (an unknown path, a wrong method, a body its validation refuses) in the same OpenAI body
+    # (PR #58); by default they are {"detail": ...}, which OpenAI clients do not read
+    from fastapi.exceptions import RequestValidationError
+    from starlette.exceptions import HTTPException as _HTTPError
+
+    @app.exception_handler(_HTTPError)
+    async def _http_error(request, e):
+        typ = "not_found_error" if e.status_code == 404 else "invalid_request_error"
+        return JSONResponse(apierr.body(e.detail, typ), status_code=e.status_code, headers=getattr(e, "headers", None))
+
+    @app.exception_handler(RequestValidationError)
+    async def _invalid(request, e):
+        errs = e.errors()
+        loc = [str(x) for x in (errs[0].get("loc") or ()) if x != "body"] if errs else []
+        msg = "; ".join("%s: %s" % (".".join(str(x) for x in r.get("loc", ())), r.get("msg", "")) for r in errs)
+        return JSONResponse(apierr.body(msg or "invalid request", param=".".join(loc) or None), status_code=422)
+
+    def _bad(e):
+        """a ValueError of a request as HTTP 400; an oai.RequestError also names the field (#38)"""
+        p = getattr(e, "param", None)
+        if p:
+            code = "unsupported_" + p if p in ("tool_choice", "response_format") else None
+            return JSONResponse(apierr.body(e, code=code, param=p), status_code=400)
+        return _err(400, str(e))
 
     def _auth(request):
         key = cfg["api_key"]
         return not key or request.headers.get("authorization", "") == "Bearer " + key
 
+    on_gpu = K.cp is not None and os.environ.get("KINDI_DEVICE", "gpu") != "cpu"
+    card = {}
+    if on_gpu:   # the card this server runs on, so a monitor can match it with NVML (CUDA_VISIBLE_DEVICES renumbers)
+        try:
+            dev = K.cp.cuda.Device()
+            card["gpu_pci"] = str(dev.pci_bus_id).lower()
+            u = bytes(K.cp.cuda.runtime.getDeviceProperties(dev.id).get("uuid", b"") or b"")[:16]
+            if len(u) == 16:
+                h = u.hex()
+                card["gpu_uuid"] = "GPU-%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:])
+        except Exception:  # noqa: BLE001 - telemetry only
+            pass
+
+    def _busy(b):
+        if not b["active"]:
+            return None
+        return {"phase": b["phase"], "elapsed_s": round(time.time() - b["started"]),
+                "prompt_tokens": b["prompt_tokens"], "reused": b["cached"],
+                "prompt_read": "%d/%d" % (b["read"], b["prompt_tokens"] - b["cached"]), "generated": b["generated"]}
+
+    mem = [0.0, 0, 0]   # (time, free, total): memGetInfo at most once a second, however often /health is asked
+
     @app.get("/health")
     def health():
         free = total = 0
-        if K.cp is not None and os.environ.get("KINDI_DEVICE", "gpu") != "cpu":
-            free, total = K.cp.cuda.runtime.memGetInfo()
-        b = K.busy
-        busy = None
-        if b["active"]:
-            busy = {"phase": b["phase"], "elapsed_s": round(time.time() - b["started"]),
-                    "prompt_tokens": b["prompt_tokens"], "reused": b["cached"],
-                    "prompt_read": "%d/%d" % (b["read"], b["prompt_tokens"] - b["cached"]), "generated": b["generated"]}
-        return {"ok": True, "kindi": __version__, "commit": COMMIT, "model": model_id, "ctx": K.eng.ctx, "head": K.head_active(),
-                "uptime_s": round(time.time() - K.t0), "busy": busy, "stats": K.stats, "drafting": K.drafting(),
-                "queue": dict(SCHED.counts(), yields=getattr(K, "yields", 0)),
-                "gpu_free_mib": round(free / 1048576.0), "gpu_total_mib": round(total / 1048576.0)}
+        if on_gpu:
+            now = time.time()
+            if now - mem[0] >= 1.0:
+                mem[1], mem[2] = K.cp.cuda.runtime.memGetInfo()
+                mem[0] = now
+            free, total = mem[1], mem[2]
+        views = getattr(K, "slot_views", None) or [K]
+        each = [_busy(v.busy) for v in views]
+        busy = next((e for e in each if e), None)
+        return dict({"ok": True, "kindi": __version__, "commit": COMMIT, "model": model_id, "ctx": K.eng.ctx, "lora": getattr(K.eng, "lora_hash", None) or K.adapters(),
+                     "head": K.head_active(), "uptime_s": round(time.time() - K.t0), "busy": busy, "stats": K.stats,
+                     "drafting": K.drafting(), "queue": dict(SCHED.counts(), yields=getattr(K, "yields", 0),
+                                                            **(adm[-1].stats() if adm else {})),
+                     "slots": {"n": len(views), "busy": sum(1 for e in each if e),
+                               "each": [e or {"phase": "idle"} for e in each]},
+                     "last": dict(LAST) or None,
+                     "gpu_free_mib": round(free / 1048576.0), "gpu_total_mib": round(total / 1048576.0),
+                     "device": "gpu" if on_gpu else "cpu"}, **card, **{k: v for k, v in _extra().items()
+                                                                      if k not in card})
+
+    def _extra():
+        """a backend's own /health fields (Flash-Next: its card fields, PyTorch not CuPy, and the expert numbers)"""
+        f = getattr(K.nanbeige, "health_extra", None)
+        if f is None:
+            return {}
+        try:
+            return dict(f())
+        except Exception:  # noqa: BLE001 - telemetry only
+            return {}
 
     def _overflow(e):
-        return JSONResponse({"error": {"message": str(e), "type": "invalid_request_error", "param": "messages",
-                                       "code": "context_length_exceeded"}}, status_code=400)
+        return JSONResponse(apierr.overflow(e), status_code=400)
 
     @app.get("/v1/models")
     def models(request: Request):
@@ -725,9 +1120,13 @@ def create_app(cfg, log=print):
             return _err(401, "invalid API key", "authentication_error")
         ctx = K.eng.ctx
         # the real window under every name that agent harnesses read (vLLM, llama.cpp, LM Studio, OpenRouter style)
-        return {"object": "list", "data": [{"id": model_id, "object": "model", "created": int(K.t0),
+        ad = K.adapters()
+        ids = [model_id] + (["%s+%s" % (model_id, n) for n in ad["loaded"]] + ["%s+base" % model_id] if ad else [])
+        # the real window under every name that agent harnesses read (vLLM, llama.cpp, LM Studio, OpenRouter style);
+        # with LoRA adapters, one alias per adapter (<model>+<adapter>, and <model>+base for none)
+        return {"object": "list", "data": [{"id": i, "object": "model", "created": int(K.t0),
                                             "owned_by": "kindi", "context_length": ctx, "max_model_len": ctx,
-                                            "max_context_length": ctx, "meta": {"n_ctx": ctx}}]}
+                                            "max_context_length": ctx, "meta": {"n_ctx": ctx}} for i in ids]}
 
     async def _tokenize(request: Request):
         if not _auth(request):
@@ -778,6 +1177,19 @@ def create_app(cfg, log=print):
             req = await request.json()
         except Exception:  # noqa: BLE001
             return _err(400, "the body is not JSON")
+        from . import oai
+        try:
+            oai.check_messages(req)
+            getattr(K, "check_adapter", lambda r: None)(req)   # test doubles and older backends have no adapters
+        except ValueError as e:
+            return _bad(e)
+        try:
+            _validate_response_format(req)
+        except RequestError as e:
+            return _bad(e)
+        if is_structured(req.get("response_format") or {}) and not getattr(K, "supports_json_grammar", False):
+            return _bad(RequestError("structured output (response_format) is not supported by the %s backend"
+                                     % getattr(K, "variant", ""), "response_format"))
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
         # every request is counted before it waits for the engine: a prompt that does not fit gets its HTTP 400 at
         # once (a queued request used to wait for the request ahead of it, then fail), and a dry run ends here
@@ -790,7 +1202,7 @@ def create_app(cfg, log=print):
                         "usage": {"prompt_tokens": e.n, "completion_tokens": 0, "total_tokens": e.n}}
             return _overflow(e)
         except ValueError as e:
-            return _err(400, str(e))
+            return _bad(e)
         except Exception:  # noqa: BLE001 - anything else: the request itself reports it
             ids = None
         if dry:
@@ -819,12 +1231,20 @@ def create_app(cfg, log=print):
 
         if req.get("stream"):
             def sse():
-                with K.lock:
+                V = K.acquire(req)
+                try:
+                    for item in _sse(V):
+                        yield item
+                finally:
+                    K.release(V)
+
+            def _sse(V):
+                with V.lock:
                     mine["started"] = True
                     yield chunk({"role": "assistant", "content": ""})
                     held, in_call = "", False
                     try:
-                        for kind, val in run_generate(K, req, cancel, prio):
+                        for kind, val in run_generate(V, req, cancel, prio):
                             if kind == "reasoning":
                                 yield chunk({"reasoning_content": val})
                             elif kind == "text":
@@ -855,16 +1275,15 @@ def create_app(cfg, log=print):
                                 inc = (req.get("stream_options") or {}).get("include_usage")
                                 yield chunk({}, info["finish"], info["usage"] if inc else None)
                     except OverflowError as e:
-                        yield "data: " + json.dumps({"error": {"message": str(e), "type": "invalid_request_error",
-                                                               "code": "context_length_exceeded"}}) + "\n\n"
+                        yield "data: " + json.dumps(apierr.overflow(e)) + "\n\n"
                     except ValueError as e:
-                        yield "data: " + json.dumps({"error": {"message": str(e), "type": "invalid_request_error"}}) + "\n\n"
+                        yield "data: " + json.dumps(apierr.body(e)) + "\n\n"
                     except Exception as e:
-                        yield "data: " + json.dumps({"error": {"message": "kindi: %s" % e, "type": "server_error"}}) + "\n\n"
-                        _after_engine_error(K, e)
+                        yield "data: " + json.dumps(apierr.body("kindi: %s" % e, "server_error")) + "\n\n"
+                        _after_engine_error(V, e)
                     yield "data: [DONE]\n\n"
                     if not cancel.is_set():
-                        K.after_turn(locked=True)     # the client has its answer; the next request waits for this
+                        V.after_turn(locked=True)     # the client has its answer; the next request waits for this     # the client has its answer; the next request waits for this
             async def relay():
                 # the generator runs in a worker thread; if the client disconnects, Starlette cancels this
                 # coroutine, the finally sets `cancel`, and the engine stops at its next token
@@ -898,13 +1317,19 @@ def create_app(cfg, log=print):
             return StreamingResponse(relay(), media_type="text/event-stream")
 
         def run():
-            with K.lock:
-                mine["started"] = True
-                info = None
-                for kind, val in run_generate(K, req, cancel, prio):
-                    if kind == "done":
-                        info = val
-                return info
+            V = K.acquire(req)
+            try:
+                with V.lock:
+                    mine["started"] = True
+                    info = None
+                    for kind, val in run_generate(V, req, cancel, prio):
+                        if kind == "done":
+                            info = val
+                    if V is not K and info is not None and not cancel.is_set():
+                        V.after_turn(locked=True)     # (a slot saves its turn before another request takes it)
+                    return info
+            finally:
+                K.release(V)
 
         def answer(info):
             msg = {"role": "assistant",
@@ -922,13 +1347,11 @@ def create_app(cfg, log=print):
         def failed(e):
             """(status, body) of a request that raised"""
             if isinstance(e, OverflowError):
-                return 400, {"error": {"message": str(e), "type": "invalid_request_error", "param": "messages",
-                                       "code": "context_length_exceeded"}}
+                return 400, apierr.overflow(e)
             if isinstance(e, ValueError):
-                return 400, {"error": {"message": str(e), "type": "invalid_request_error",
-                                       "code": "invalid_request_error"}}
+                return 400, apierr.body(e)
             _after_engine_error(K, e)
-            return 500, {"error": {"message": "kindi: %s" % e, "type": "server_error", "code": "server_error"}}
+            return 500, apierr.body("kindi: %s" % e, "server_error")
 
         loop = asyncio.get_event_loop()
         # kindi_keepalive (or the header X-Kindi-Keepalive: 1): a non-streaming client behind a proxy with an idle
@@ -946,8 +1369,7 @@ def create_app(cfg, log=print):
                         yield " "
                     try:
                         info = fut.result()
-                        out = answer(info) if info is not None else {"error": {"message": "request cancelled",
-                                                                               "type": "cancelled"}}
+                        out = answer(info) if info is not None else apierr.body("request cancelled", "cancelled")
                     except Exception as e:  # noqa: BLE001
                         out = failed(e)[1]
                     yield json.dumps(out, ensure_ascii=False)
@@ -971,6 +1393,311 @@ def create_app(cfg, log=print):
         # the save of the turn's end state runs on the engine thread after this answer is sent, before the next request
         SCHED.submit(K.after_turn, PRIO_TURN)
         return answer(info)
+
+    # ------------------------------------------------------------------ the Anthropic Messages API (PR #64)
+    # A Messages request is translated to a chat request and run by completions() above, streamed, so it shares the
+    # slots, the queue, priorities, the prompt cache, tool calls and thinking; kindi/anthropic.py maps the chunks back.
+    from starlette.requests import Request as _Request
+    from . import anthropic as A
+
+    def _a_err(status, msg):
+        st, body = A.error(status, msg)
+        return JSONResponse(body, status_code=st)
+
+    def _a_auth(request):
+        key = cfg["api_key"]
+        return not key or request.headers.get("x-api-key", "") == key or _auth(request)
+
+    async def _a_chat(request, chat):
+        """run a chat request through completions() as if it came over HTTP; the outer request's disconnect
+        reaches it, so a client that goes away stops the engine as on the chat endpoint"""
+        raw = json.dumps(chat).encode()
+        hs = [(k, v) for k, v in request.scope["headers"] if k not in (b"content-length", b"authorization",
+                                                                         b"x-api-key", b"content-type")]
+        hs += [(b"content-length", str(len(raw)).encode()), (b"content-type", b"application/json")]
+        if cfg["api_key"]:
+            hs.append((b"authorization", ("Bearer " + cfg["api_key"]).encode()))
+        sent = [False]
+
+        async def receive():
+            if not sent[0]:
+                sent[0] = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            return await request.receive()
+        return await completions(_Request(dict(request.scope, headers=hs, path="/v1/chat/completions"), receive))
+
+    async def _a_body(request):
+        if not _a_auth(request):
+            return None, _a_err(401, "invalid API key (send x-api-key)")
+        try:
+            return await request.json(), None
+        except Exception:  # noqa: BLE001
+            return None, _a_err(400, "the body is not JSON")
+
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count(request: Request):
+        body, bad = await _a_body(request)
+        if bad is not None:
+            return bad
+        try:
+            chat = A.to_chat(dict(body, max_tokens=1) if isinstance(body, dict) else body)
+        except A.BadRequest as e:
+            return _a_err(400, str(e))
+        r = await _a_chat(request, dict(chat, stream=False, dry_run=True))
+        if isinstance(r, dict):
+            return {"input_tokens": r["usage"]["prompt_tokens"]}
+        st, b = A.from_openai_error(r.status_code, json.loads(r.body))
+        return JSONResponse(b, status_code=st)
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request):
+        body, bad = await _a_body(request)
+        if bad is not None:
+            return bad
+        try:
+            chat = A.to_chat(body)
+        except A.BadRequest as e:
+            return _a_err(400, str(e))
+        r = await _a_chat(request, chat)
+        if not isinstance(r, StreamingResponse):
+            st, b = A.from_openai_error(r.status_code, json.loads(r.body))
+            return JSONResponse(b, status_code=st)
+        tr = A.Translator(body.get("model") or model_id)
+
+        async def events():
+            it = r.body_iterator
+            try:
+                for e in tr.start():
+                    yield e
+                async for item in it:
+                    for ln in (item.decode() if isinstance(item, bytes) else item).split("\n"):
+                        for e in tr.line(ln):
+                            yield e
+                for e in tr.end():
+                    yield e
+            finally:
+                await it.aclose()                 # a client that went away: the chat relay stops the engine
+        if body.get("stream"):
+            return StreamingResponse(events(), media_type="text/event-stream")
+        # not streamed: collect the events, and stop the engine if the client goes away meanwhile
+        gen = events()
+        task = asyncio.ensure_future(_drain(gen))
+        while not task.done():
+            done, _ = await asyncio.wait([task], timeout=1.0)
+            if not done and await request.is_disconnected():
+                task.cancel()
+                await gen.aclose()
+                return _a_err(400, "request cancelled")
+        if tr.failed:
+            return JSONResponse(tr.failed[1], status_code=tr.failed[0])
+        return tr.message()
+
+    async def _drain(gen):
+        async for _ in gen:
+            pass
+
+    # ------------------------------------------------------------------ the OpenAI Responses API (PR #62)
+    # Stateless: the request is translated to a chat request and run by completions() above, streamed, so it shares
+    # the slots, the queue, priorities, the prompt cache and tool calls; kindi/api/responses.py maps the chunks back.
+    @app.post("/v1/responses")
+    async def responses(request: Request):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _err(400, "the body is not JSON")
+        try:
+            chat_req = responses_api.to_chat(body)
+        except ValueError as e:
+            return _err(400, str(e))
+        want_stream = bool(chat_req.pop("stream", False))
+        r = await _a_chat(request, dict(chat_req, stream=True, stream_options={"include_usage": True}))
+        if not isinstance(r, StreamingResponse):
+            return r                                 # the chat endpoint's own error body (too long, busy, ...)
+        tr = responses_api.Stream(body.get("model") or model_id, chat_req)
+
+        async def events():
+            it = r.body_iterator
+            try:
+                for e in tr.start():
+                    yield e
+                async for item in it:
+                    for ln in (item.decode() if isinstance(item, bytes) else item).split("\n"):
+                        for e in tr.line(ln):
+                            yield e
+                for e in tr.end():
+                    yield e
+            finally:
+                await it.aclose()                     # a client that went away: the chat relay stops the engine
+        if want_stream:
+            return StreamingResponse(events(), media_type="text/event-stream")
+        gen = events()
+        task = asyncio.ensure_future(_drain(gen))
+        while not task.done():
+            done, _ = await asyncio.wait([task], timeout=1.0)
+            if not done and await request.is_disconnected():
+                task.cancel()
+                await gen.aclose()
+                return _err(400, "request cancelled")
+        if tr.failed:
+            return JSONResponse(tr.failed[1], status_code=tr.failed[0])
+        return tr.object()
+
+    # Chat sessions (REQ-0016): the host-only store `kindi chat` records and the `kindi sessions` CLI reads.
+    # These routes never touch the engine, the GPU or the prompt cache.
+    from .sessions import STATUSES as SESSION_STATUSES
+    from .sessions import SessionStore
+    from .sessions import slug as session_slug
+
+    # Each request gets its own store, so the lock must live in the app: two concurrent
+    # status/tag posts would otherwise race their read-modify-write.
+    _SESSIONS_LOCK = threading.Lock()
+
+    def _session_store():
+        root = cfg.get("state_dir") or os.path.join(os.getcwd(), ".kindi")
+        return SessionStore(os.path.join(root, "sessions"))
+
+    def _session_summary(rec):
+        return {"id": rec.get("id"), "title": rec.get("title"), "status": rec.get("status"),
+                "tags": rec.get("tags") or [], "created": rec.get("created"), "updated": rec.get("updated"),
+                "unread": bool(rec.get("unread")), "protected": bool(rec.get("protected")),
+                "message_count": len(rec.get("messages") or [])}
+
+    def _valid_session_id(sid):
+        return isinstance(sid, str) and len(sid) == 12 and all(c in "0123456789abcdef" for c in sid)
+
+    def _session_or_none(sid):
+        """The record for sid, or an error response. Only the store's 12-hex ids reach a file read."""
+        if not _valid_session_id(sid):
+            return None, _err(400, "invalid session id", "invalid_request_error", param="id")
+        try:
+            return _session_store().get(sid), None
+        except KeyError:
+            return None, _err(404, "no session %r" % sid, "not_found", param="id")
+
+    @app.get("/sessions")
+    def sessions_list(request: Request, status: str = None, tag: str = None):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        if status is not None and status not in SESSION_STATUSES:
+            return _err(400, "status must be one of %s (got %r)" % (list(SESSION_STATUSES), status),
+                        "invalid_request_error", param="status")
+        with _SESSIONS_LOCK:
+            rows = _session_store().list(status=status, tag=tag)
+        return {"sessions": [_session_summary(r) for r in rows]}
+
+    @app.post("/sessions", status_code=201)
+    async def sessions_create(request: Request):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _err(400, "the body is not JSON")
+        if not isinstance(body, dict):
+            return _err(400, "the body must be a JSON object")
+        title = body.get("title", "")
+        if not isinstance(title, str):
+            return _err(400, "title must be a string", "invalid_request_error", param="title")
+        tags = body.get("tags", [])
+        if not isinstance(tags, list) or any(not isinstance(t, str) for t in tags):
+            return _err(400, "tags must be a list of strings", "invalid_request_error", param="tags")
+        status = body.get("status", "open")
+        if status not in SESSION_STATUSES:
+            return _err(400, "status must be one of %s (got %r)" % (list(SESSION_STATUSES), status),
+                        "invalid_request_error", param="status")
+        protected = body.get("protected", False)
+        if not isinstance(protected, bool):
+            return _err(400, "protected must be true or false", "invalid_request_error", param="protected")
+        raw_messages = body.get("messages", [])
+        if not isinstance(raw_messages, list):
+            return _err(400, "messages must be a list", "invalid_request_error", param="messages")
+        messages = []
+        for i, message in enumerate(raw_messages):
+            if not isinstance(message, dict):
+                return _err(400, "messages[%d] must be an object" % i, "invalid_request_error", param="messages")
+            role, content = message.get("role"), message.get("content")
+            if role not in ("system", "user", "assistant", "tool"):
+                return _err(400, "messages[%d].role must be system, user, assistant or tool" % i,
+                            "invalid_request_error", param="messages")
+            if not isinstance(content, str):
+                return _err(400, "messages[%d].content must be a string" % i,
+                            "invalid_request_error", param="messages")
+            messages.append((role, content))
+        with _SESSIONS_LOCK:
+            rec = _session_store().create(title=title, messages=messages, tags=tags,
+                                          status=status, protected=protected)
+        return rec
+
+    @app.get("/sessions/{sid}")
+    def sessions_show(request: Request, sid: str):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        with _SESSIONS_LOCK:
+            rec, err = _session_or_none(sid)
+        if err is not None:
+            return err
+        return rec
+
+    @app.get("/sessions/{sid}/export")
+    def sessions_export(request: Request, sid: str):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        with _SESSIONS_LOCK:
+            rec, err = _session_or_none(sid)
+            if err is not None:
+                return err
+            text = _session_store().export_markdown(rec)
+            name = "%s-%s.md" % (rec["created"][:10], session_slug(rec["title"]) or rec["id"])
+        return Response(text, media_type="text/markdown; charset=utf-8",
+                        headers={"Content-Disposition": 'attachment; filename="%s"' % name})
+
+    async def _sessions_post(request: Request, sid: str, action):
+        if not _auth(request):
+            return _err(401, "invalid API key", "authentication_error")
+        if action == "read":
+            with _SESSIONS_LOCK:
+                rec, err = _session_or_none(sid)
+                if err is not None:
+                    return err
+                return _session_summary(_session_store().mark_read(rec["id"]))
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _err(400, "the body is not JSON")
+        if not isinstance(body, dict):
+            return _err(400, "the body must be a JSON object")
+        if action == "status":
+            status = body.get("status")
+            if status not in SESSION_STATUSES:
+                return _err(400, "status must be one of %s (got %r)" % (list(SESSION_STATUSES), status),
+                            "invalid_request_error", param="status")
+        else:
+            tag = body.get("tag")
+            if not isinstance(tag, str) or not tag.strip():
+                return _err(400, "tag must be a non-empty string", "invalid_request_error", param="tag")
+        with _SESSIONS_LOCK:
+            rec, err = _session_or_none(sid)
+            if err is not None:
+                return err
+            store = _session_store()
+            if action == "status":
+                return _session_summary(store.set_status(rec["id"], body.get("status")))
+            return _session_summary(store.add_tag(rec["id"], body.get("tag")))
+
+    async def _sessions_status(request: Request, sid: str):
+        return await _sessions_post(request, sid, "status")
+
+    async def _sessions_tags(request: Request, sid: str):
+        return await _sessions_post(request, sid, "tags")
+
+    async def _sessions_read(request: Request, sid: str):
+        return await _sessions_post(request, sid, "read")
+
+    app.add_api_route("/sessions/{sid}/status", _sessions_status, methods=["POST"])
+    app.add_api_route("/sessions/{sid}/tags", _sessions_tags, methods=["POST"])
+    app.add_api_route("/sessions/{sid}/read", _sessions_read, methods=["POST"])
 
     return app
 

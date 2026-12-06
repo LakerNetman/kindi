@@ -4,14 +4,18 @@
   kindi fast-head               build the cluster file for the fast head (optional; ~2 minutes)
   kindi verify                  check greedy output against llama.cpp's reference (token for token)
   kindi bench                   measure speed and GPU memory
+  kindi io                      measure this host's memory-tier rates (RAM copy, disk read, PCIe)
   kindi serve                   run the OpenAI-compatible server
-  kindi chat                    chat in the terminal (no server needed)
+  kindi chat                    chat in the terminal (no server needed; saves the session unless --no-record;
+                                --resume SESSION_ID continues a saved session in place)
+  kindi sessions                list, triage, tag and export chat sessions as raw markdown
   kindi head exact|fast         choose the output head of a running server (next request, no restart)
   kindi info                    show the configuration, the pack and the GPU
 Global options: --config FILE, --pack DIR, --state-dir DIR, --ctx N."""
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -22,6 +26,148 @@ from . import config as C
 def log(msg):
     sys.stdout.write("[kindi %s] %s\n" % (time.strftime("%H:%M:%S"), msg))
     sys.stdout.flush()
+
+
+def cmd_sessions(cfg, a):
+    """kindi sessions list|show|export|triage|tag|status|import (host-only; reads state_dir/sessions)."""
+    from .sessions import SessionStore, STATUSES
+    st = SessionStore(os.path.join(cfg["state_dir"], "sessions"))
+
+    def _flags(r):
+        out = ""
+        if r.get("unread"):
+            out += "  [unread]"
+        if r.get("protected"):
+            out += "  [protected]"
+        return out
+    if a.action == "list":
+        rows = st.list(status=a.status, tag=a.tag)
+        if not rows:
+            log("no sessions")
+            return 0
+        for r in rows:
+            log("%s  %-24s %-13s %d msgs  %s%s" % (r["id"], r["title"][:24], r["status"],
+                                               len(r.get("messages") or []),
+                                               ",".join(r.get("tags") or []), _flags(r)))
+        return 0
+    if a.action == "show":
+        if not a.id:
+            raise SystemExit("kindi sessions show: give a session id")
+        rec = st.get(a.id[0])
+        st.mark_read(a.id[0])
+        sys.stdout.write(st.export_markdown(rec))
+        return 0
+    if a.action == "triage":
+        rows = st.triage()
+        if not rows:
+            log("triage queue is empty")
+            return 0
+        for r in rows:
+            log("%s  %-24s %-13s %d msgs  %s%s" % (r["id"], r["title"][:24], r["status"],
+                                               len(r.get("messages") or []),
+                                               ",".join(r.get("tags") or []), _flags(r)))
+        return 0
+    if a.action == "protect":
+        if not a.id:
+            raise SystemExit("kindi sessions protect: give a session id")
+        rec = st.set_protected(a.id[0], on=not a.off)
+        log("session %s %sprotected" % (a.id[0], "un" if a.off else ""))
+        return 0
+    if a.action == "export":
+        if not a.id:
+            raise SystemExit("kindi sessions export: give at least one session id")
+        for sid in a.id:
+            path = st.export_file(st.get(sid), a.out or os.getcwd())
+            log("exported %s -> %s" % (sid, path))
+        return 0
+    if a.action == "tag":
+        if not a.id or not a.tag:
+            raise SystemExit("kindi sessions tag: give a session id and --tag")
+        st.add_tag(a.id[0], a.tag)
+        log("tagged %s with %s" % (a.id[0], a.tag))
+        return 0
+    if a.action == "status":
+        if not a.id or not a.status:
+            raise SystemExit("kindi sessions status: give a session id and --status")
+        if a.status not in STATUSES:
+            raise SystemExit("kindi sessions: status must be one of %s (got %r)" % (STATUSES, a.status))
+        st.set_status(a.id[0], a.status)
+        log("session %s -> %s" % (a.id[0], a.status))
+        return 0
+    if a.action == "import":
+        if not a.id:
+            raise SystemExit("kindi sessions import: give a markdown file (or - for stdin)")
+        text = sys.stdin.read() if a.id[0] == "-" else open(a.id[0], encoding="utf-8").read()
+        rec = st.import_markdown(text)
+        log("imported %s (%d msgs)" % (rec["id"], len(rec["messages"])))
+        return 0
+    if a.action == "prune":
+        rows = st.prune(older_than_days=a.days, statuses=None if a.all else ("resolved",),
+                        dry_run=bool(a.dry_run))
+        if not rows:
+            log("no sessions older than %d days" % a.days)
+            return 0
+        kept = sum(1 for r in rows if r.get("protected"))
+        for r in rows:
+            log("%s  %-24s %-13s updated %s%s" % (r["id"], r["title"][:24], r["status"], r["updated"],
+                                                  "  (protected: kept)" if r.get("protected") else ""))
+        log("%s %d session(s)" % ("would prune" if a.dry_run else "pruned", len(rows) - kept))
+        if kept:
+            log("%d protected session(s) kept" % kept)
+        return 0
+    if a.action == "stats":
+        stats = st.stats()
+        if a.json:
+            import json as _json
+            sys.stdout.write(_json.dumps(stats, indent=2) + "\n")
+            return 0
+        log("sessions: %d (open %d, needs-review %d, resolved %d, unread %d, protected %d)" % (
+            stats["sessions"], stats["by_status"]["open"],
+            stats["by_status"]["needs-review"], stats["by_status"]["resolved"],
+            stats["unread"], stats["protected"]))
+        log("messages: %d, stored bytes: %d" % (stats["messages"], stats["bytes"]))
+        if stats["sessions"]:
+            log("oldest updated %s, newest updated %s" % (stats["oldest_updated"], stats["newest_updated"]))
+        return 0
+    raise SystemExit("kindi sessions: unknown action")
+
+
+def _record_chat(cfg, msgs):
+    """Save a chat transcript as a session (host-only; no GPU touched)."""
+    from .sessions import SessionStore
+    convo = [m for m in msgs if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()]
+    if not convo:
+        return None
+    title = next((str(m["content"]).strip().splitlines()[0][:60] for m in convo if m["role"] == "user"), "chat")
+    st = SessionStore(os.path.join(cfg["state_dir"], "sessions"))
+    rec = st.create(title=title, messages=[(m["role"], m["content"]) for m in convo])
+    return rec["id"]
+
+
+def _resume_chat(cfg, sid):
+    """Load a stored session's turns as the chat seed; unknown or malformed ids refuse loudly."""
+    from .sessions import SessionStore
+    if not sid or not re.fullmatch(r"[0-9a-f]{12}", str(sid)):
+        raise SystemExit("kindi chat --resume: the session id must be 12 hex characters (got %r)" % sid)
+    st = SessionStore(os.path.join(cfg["state_dir"], "sessions"))
+    try:
+        rec = st.get(sid)
+    except KeyError:
+        raise SystemExit("kindi chat --resume: no session %s (kindi sessions list)" % sid)
+    return rec, [{"role": m["role"], "content": m["content"]}
+                  for m in rec.get("messages", [])
+                  if m.get("role") in ("system", "user", "assistant")]
+
+
+def _append_chat(cfg, sid, msgs):
+    """Append the new turns of a resumed chat back to its stored session."""
+    from .sessions import SessionStore
+    convo = [m for m in msgs if m.get("role") in ("user", "assistant") and str(m.get("content") or "").strip()]
+    if not convo:
+        return None
+    st = SessionStore(os.path.join(cfg["state_dir"], "sessions"))
+    rec = st.append_messages(sid, [(m["role"], m["content"]) for m in convo])
+    return rec["id"]
 
 
 def _setup_gpu_env(cfg):
@@ -67,17 +213,45 @@ def cmd_fast_head(cfg, a):
 def cmd_verify(cfg, a):
     _setup_gpu_env(cfg)
     from .verify import run
-    return run(cfg, log=log)
+    rc = run(cfg, log=log)
+    if rc in (0, 1):                     # PASS or FAIL (2: no reference): kept for kindi plan (the verify-once cache)
+        from .fingerprint import record_verify
+        record_verify(cfg["pack"], rc, log=log)
+    return rc
 
 
 def cmd_bench(cfg, a):
     _setup_gpu_env(cfg)
+    cfg = type(cfg)(cfg, sample_vram=bool(getattr(a, "sample_vram", False)), vram_sample_s=getattr(a, "vram_sample_s", None))
     from .bench import run
     return run(cfg, log=log)
 
 
+def cmd_turbo(cfg, a):
+    from .turbo import table
+    print(table())
+    return 0
+
+
+def cmd_io(cfg, a):
+    from . import io_probe
+    mib = a.mib if a.mib is not None else io_probe.DEFAULT_MIB
+    return io_probe.run(mib, a.disk_dir, a.skip, a.json)
+
+
 def cmd_serve(cfg, a):
+    from . import turbo
+    if getattr(a, "explain", False):
+        print(turbo.table())
+        return 0
+    if turbo.active(cfg):
+        os.environ["KINDI_TURBO"] = "1"          # the DeepSeek server and engines read it from the environment
+        turbo.apply("serve", log=log, cfg=cfg)
     _setup_gpu_env(cfg)
+    if getattr(a, "slots", None):
+        cfg["slots"] = a.slots
+    if int(cfg.get("slots") or 1) > 1:                  # decode slots: the engine reads KINDI_SLOTS (kindi/slots.py)
+        os.environ["KINDI_SLOTS"] = str(int(cfg["slots"]))
     from .server import serve
     serve(cfg, log=log)
     return 0
@@ -87,8 +261,14 @@ def cmd_chat(cfg, a):
     _setup_gpu_env(cfg)
     from .server import Kindi
     K = Kindi(cfg, log=log)
-    msgs = []
-    if a.system:
+    msgs, seed_len = [], 0
+    if a.resume:
+        rec, seeded = _resume_chat(cfg, a.resume)
+        msgs = [{"role": "system", "content": a.system}] if a.system else []
+        msgs += seeded
+        seed_len = len(msgs)
+        print("resumed session %s (%d prior turns)" % (rec["id"], len(seeded)))
+    elif a.system:
         msgs.append({"role": "system", "content": a.system})
     print("Kindi %s - type a message, /reset to start over, /exit to quit." % __version__)
     while True:
@@ -96,9 +276,9 @@ def cmd_chat(cfg, a):
             line = input("\nyou> ")
         except (EOFError, KeyboardInterrupt):
             print()
-            return 0
+            break
         if line.strip() in ("/exit", "/quit"):
-            return 0
+            break
         if line.strip() == "/reset":
             msgs = msgs[:1] if a.system else []
             continue
@@ -115,6 +295,26 @@ def cmd_chat(cfg, a):
             else:
                 sys.stdout.write("\n  (%.1f tokens/s)" % val["timing"]["gen_tok_s"])
         msgs.append({"role": "assistant", "content": reply})
+    if not a.no_record:
+        if a.resume:
+            sid = _append_chat(cfg, a.resume, msgs[seed_len:])
+            if sid:
+                print("\nappended to session %s (kindi sessions list)" % sid)
+        else:
+            sid = _record_chat(cfg, msgs)
+            if sid:
+                print("\nsaved session %s (kindi sessions list)" % sid)
+
+
+def cmd_caps(cfg, a):
+    from . import caps as _caps
+    report = _caps.probe()
+    if getattr(a, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    for line in _caps.render(report):
+        print(line)
+    return 0
 
 
 def cmd_head(cfg, a):
@@ -129,13 +329,31 @@ def cmd_head(cfg, a):
 
 def cmd_models(cfg, a):
     from .catalog import list_models
-    list_models(cfg, log=log)
+    list_models(cfg, log=log, as_json=getattr(a, "json", False))
     return 0
 
 
 def cmd_use(cfg, a):
     from .catalog import use
     return use(cfg, a.model, gguf=a.gguf, log=log)
+
+
+def cmd_cards(cfg, a):
+    from . import cards
+    return cards.main(["--json"] if a.json else [])
+
+
+def cmd_plan(cfg, a):
+    if a.rest and not a.rest[0].startswith("-"):
+        from . import fingerprint
+        return fingerprint.main(a.rest)
+    from . import place
+    return place.main(a.rest)
+
+
+def cmd_route(cfg, a):
+    from . import route
+    return route.main(a.rest)
 
 
 def cmd_info(cfg, a):
@@ -148,8 +366,12 @@ def cmd_info(cfg, a):
     if os.path.exists(man):
         m = json.load(open(man))
         print("pack: %s - %s, from %s" % (cfg["pack"], m.get("model"), m.get("source_file")))
-        if m.get("backend") == "kindi_lightning":
+        if m.get("backend") == "kindi_qwen4exp":
+            print("backend: Kindi Flash-Next (qwen4exp: card engine, CPU experts, MTP head)")
+        elif m.get("backend") == "kindi_lightning":
             print("backend: Kindi Lightning CUDA (Nemotron-H MoE), exact head")
+        elif m.get("backend") == "kindi_inkling2":
+            print("backend: Kindi Inkling 2 (looped MoE: CPU, hybrid or full-VRAM CUDA)")
         elif m.get("backend") == "kindi_gemma4":
             print("backend: Kindi Gemma 4 CUDA")
             print("fast head: %s" % ("available" if os.path.exists(os.path.join(cfg["pack"],"head_clusters.npz"))
@@ -183,12 +405,26 @@ def _malloc_tuning():
 
 
 def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    if args and args[0] in ("plan", "route"):       # their own options (kindi plan --help), no config needed
+        if args[0] == "plan":
+            if len(args) > 1 and not args[1].startswith("-"):     # kindi plan FILE: the model-family fingerprint
+                from . import fingerprint
+                return fingerprint.main(args[1:])
+            from . import place
+            return place.main(args[1:])
+        from . import route
+        return route.main(args[1:])
     _malloc_tuning()
     p = argparse.ArgumentParser(prog="kindi", description="Kindi %s - native CUDA inference for ternary models and Gemma 4" % __version__)
     p.add_argument("--config")
     p.add_argument("--pack")
     p.add_argument("--state-dir", dest="state_dir")
     p.add_argument("--ctx", type=int)
+    p.add_argument("--lora", action="append",
+                   help="LoRA adapter: [name=]FILE[:scale] (a GGUF LoRA, a PEFT folder, or the hash of one converted "
+                        "into the pack); repeat for more adapters (A3B / Flash-Next engine: chosen per request by "
+                        "the adapter field or the model alias MODEL+NAME)")
     p.add_argument("--version", action="version", version="kindi " + __version__)
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("convert", help="build the weight pack from the GGUF")
@@ -199,32 +435,98 @@ def main(argv=None):
     s.add_argument("--clusters", type=int, default=1024)
     s.add_argument("--iters", type=int, default=12)
     sub.add_parser("verify", help="check against llama.cpp's reference output")
-    sub.add_parser("bench", help="measure speed")
+    s = sub.add_parser("bench", help="measure speed")
+    s.add_argument("--sample-vram", action="store_true", help="log each card's VRAM peak during the run (nvidia-smi)")
+    s.add_argument("--vram-sample-s", type=float, metavar="SECONDS", help="the sampling interval (default 0.5)")
+    s = sub.add_parser("io", help="measure this host's memory-tier rates: RAM copy, disk read, PCIe copies")
+    s.add_argument("--mib", type=int, default=None, help="buffer/file size per probe in MiB (default 128)")
+    s.add_argument("--disk-dir", default=None,
+                   help="where to create the temporary disk-probe file (default: the system temp dir)")
+    s.add_argument("--skip", default="", help="comma-separated probes to skip: ram,disk,pcie")
+    s.add_argument("--json", nargs="?", const=True, default=False, metavar="FILE",
+                   help="print the report as JSON, or write it to FILE for plan/autotune reuse")
+    s = sub.add_parser("inkling", help="run experimental Inkling 2 Mini text inference")
+    s.add_argument("gguf", help="local Inkling 2 Mini GGUF")
+    s.add_argument("prompt")
+    s.add_argument("--max-tokens", type=int, default=128)
+    s.add_argument("--raw", action="store_true", help="use a raw completion prompt")
     s = sub.add_parser("serve", help="run the OpenAI-compatible server")
     s.add_argument("--host")
     s.add_argument("--port", type=int)
     s.add_argument("--api-key", dest="api_key")
     s.add_argument("--head", choices=("exact", "fast"))
+    s.add_argument("--slots", type=int, help="requests written at the same time (decode slots; one card, KINDI_TC=1)")
+    s.add_argument("--turbo", action="store_true",
+                   help="faster settings with slightly different output (kindi turbo lists them)")
+    s.add_argument("--explain", action="store_true", help="with --turbo: print what turbo changes and exit")
+    # docs/LORA.md and the 0.9 CHANGELOG write `kindi serve --lora ...`: the same option after the subcommand (its own
+    # dest, since a subparser's default would overwrite the value given before it)
+    s.add_argument("--lora", action="append", dest="serve_lora", metavar="[NAME=]FILE[:SCALE]",
+                   help="LoRA adapter (as kindi --lora); repeat for more adapters")
+    sub.add_parser("turbo", help="list the turbo settings: speed and output change for each")
     s = sub.add_parser("chat", help="chat in the terminal")
     s.add_argument("--system", default="")
     s.add_argument("--temperature", type=float, default=0.7)
     s.add_argument("--max-tokens", dest="max_tokens", type=int, default=1024)
+    s.add_argument("--no-record", action="store_true", help="do not save this chat as a session (state_dir/sessions)")
+    s.add_argument("--resume", metavar="SESSION_ID", help="continue a saved session (kindi sessions list) instead of starting a new one; new turns append back to it")
+    s = sub.add_parser("sessions", help="list, triage, tag and export chat sessions (state_dir/sessions)")
+    s.add_argument("action", choices=("list", "show", "export", "triage", "tag", "status", "import", "prune", "stats", "protect"))
+    s.add_argument("--off", action="store_true", help="protect: clear the protection flag instead of setting it")
+    s.add_argument("id", nargs="*", help="session id (show/export/tag/status) or file (import, - for stdin)")
+    s.add_argument("--out", help="export directory (default: current directory)")
+    s.add_argument("--tag", help="tag filter (list) or tag to add (tag)")
+    s.add_argument("--status", help="status filter (list) or new status (status)")
+    s.add_argument("--days", type=int, default=30, help="prune: delete sessions not updated for this many days")
+    s.add_argument("--all", action="store_true", help="prune: delete sessions of any status (default: resolved only)")
+    s.add_argument("--dry-run", action="store_true", help="prune: list what would be deleted without deleting")
+    s.add_argument("--json", action="store_true", help="stats: print the summary as JSON")
     s = sub.add_parser("head", help="exact or fast output head for a running server")
     s.add_argument("mode", choices=("exact", "fast"))
     sub.add_parser("info", help="show configuration, pack and GPU")
-    sub.add_parser("models", help="list the models and what fits this machine")
+    s = sub.add_parser("caps", help="what each card and this CPU can do, and which Kindi paths that enables")
+    s.add_argument("--json", action="store_true", help="machine-readable report")
+    s = sub.add_parser("models", help="list the models and what fits this machine")
+    s.add_argument("--json", action="store_true", help="one JSON list (id, what, size_gb, fits, downloaded)")
+    s = sub.add_parser("cards", help="list every GPU: VRAM, free memory, PCIe link, bandwidth, supported or not")
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("plan", help="kindi plan FILE: what a GGUF is and how Kindi runs it (header only; also "
+                                    "ORG/REPO/FILE.gguf on Hugging Face); kindi plan --model ...: place models on the "
+                                    "cards (kindi plan --help)", add_help=False)
+    s.add_argument("rest", nargs=argparse.REMAINDER)
+    s = sub.add_parser("route", help="one OpenAI endpoint in front of the plan's servers (kindi route --help)", add_help=False)
+    s.add_argument("rest", nargs=argparse.REMAINDER)
     s = sub.add_parser("use", help="download a model, build its pack and select it")
     s.add_argument("model")
     s.add_argument("--gguf", help="use this GGUF file instead of downloading it")
-    a = p.parse_args(argv)
+    a, extra = p.parse_known_args(argv)
+    if extra:
+        # `kindi sessions export --out DIR ID`: an optional-before-positional order that argparse leaves over
+        # when a positional takes any number of values (Python before 3.13); the ids are those leftovers
+        if a.cmd == "sessions" and not any(x.startswith("-") for x in extra):
+            a.id = list(a.id) + extra
+        else:
+            p.error("unrecognized arguments: %s" % " ".join(extra))
     if not a.cmd:
         p.print_help()
         return 1
-    ov = {k: getattr(a, k, None) for k in ("pack", "state_dir", "ctx", "host", "port", "api_key", "head")}
+    if a.cmd == "inkling":
+        from .inkling2_cli import run
+        if a.max_tokens < 1 or (a.ctx is not None and a.ctx < 512):
+            p.error("inkling requires --max-tokens >= 1 and --ctx >= 512")
+        return run(a)
+    if a.cmd == "serve" and getattr(a, "turbo", False):
+        os.environ["KINDI_TURBO"] = "1"
+    ov = {k: getattr(a, k, None) for k in ("pack", "state_dir", "ctx", "host", "port", "api_key", "head", "lora")}
+    if getattr(a, "serve_lora", None):
+        ov["lora"] = (ov.get("lora") or []) + a.serve_lora
+    if isinstance(ov.get("lora"), list):
+        ov["lora"] = ",".join(ov["lora"])
     cfg = C.load(a.config, ov)
     return {"convert": cmd_convert, "fast-head": cmd_fast_head, "verify": cmd_verify, "bench": cmd_bench,
-            "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
-            "models": cmd_models, "use": cmd_use}[a.cmd](cfg, a)
+            "io": cmd_io, "sessions": cmd_sessions, "caps": cmd_caps, "serve": cmd_serve, "chat": cmd_chat, "head": cmd_head, "info": cmd_info,
+            "models": cmd_models, "use": cmd_use, "cards": cmd_cards, "plan": cmd_plan, "route": cmd_route,
+            "turbo": cmd_turbo}[a.cmd](cfg, a)
 
 
 if __name__ == "__main__":
