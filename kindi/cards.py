@@ -4,7 +4,7 @@ modules: the installers run it on the host before any image exists (python3 kind
 the image as `kindi cards`.
 
 Each NVIDIA card is asked on its own (nvidia-smi -i N): a card whose query fails (a corrupt infoROM: exit 14) loses
-only the fields that failed, never the other cards (the B2 rule of install.sh). docs/dev/F6-PLACEMENT.md section 2.
+only the fields that failed, never the other cards (the B2 rule of install.sh). See docs/INSTALL.md.
 
 Copyright (c) 2026 Amir Husain. SPDX-License-Identifier: AGPL-3.0-only. See LICENSE and COMMERCIAL-LICENSE.md.
 """
@@ -213,17 +213,27 @@ def nvidia_cards(runner=None, driver_bw=None):
     return cards
 
 
-# a card whose memory is more than this share in use by other programs is left out of placements by default
-# (kindi plan --use / --place still take it): a display, another model server, a training job
-BUSY_SHARE = float(os.environ.get("KINDI_BUSY_SHARE", "0.25"))
+# A card whose memory another program mostly holds (a display, another model server, a training job) is left out of
+# placements by default (kindi plan --use / --place still take it): more than BUSY_SHARE of its memory in use, or less
+# than BUSY_FREE_MIB free. The Vulkan device choice uses the same rule (kindi/vk/vkc.py). The free-memory part counts
+# only on cards larger than SMALL_CARD_MIB: an idle 1 or 2 GB card (Quadro K420) has less than 1 GB free by itself.
+BUSY_SHARE = float(os.environ.get("KINDI_BUSY_SHARE", "0.5"))
+BUSY_FREE_MIB = 1024
+SMALL_CARD_MIB = 2048
 
 
 def busy(c):
-    """{'busy': True, 'busy_why': ...} when other programs use more than BUSY_SHARE of the card's memory, else {}"""
+    """{'busy': True, 'busy_why': ...} when another program holds the card's memory (BUSY_SHARE, BUSY_FREE_MIB), else {}"""
     used, vram = c.get("used_mib"), c.get("vram_mib")
-    if used is None or not vram or used <= BUSY_SHARE * vram:
+    if used is None or not vram:
         return {}
-    return {"busy": True, "busy_why": "in use by another program: %d MiB" % used}
+    if used > BUSY_SHARE * vram:
+        why = "more than %d%%" % round(BUSY_SHARE * 100)
+    elif vram > SMALL_CARD_MIB and vram - used < BUSY_FREE_MIB:
+        why = "less than %d MiB free" % BUSY_FREE_MIB
+    else:
+        return {}
+    return {"busy": True, "busy_why": "in use by another program: %d of %d MiB (%s)" % (used, vram, why)}
 
 
 def verdict(c):
@@ -273,13 +283,49 @@ def amd_cards(root="/sys/class/kfd/kfd/topology/nodes"):
     return out
 
 
-def inventory(runner=None, driver_bw=None, amd_root="/sys/class/kfd/kfd/topology/nodes"):
+# Intel discrete GPUs by PCI device id. The Arc engine (kindi/arc) needs Xe2 (Battlemage): its kernels use the
+# 2-D block reads and DPAS of that generation. Tested: 0xe223 (Arc Pro B70, BMG-G31, 32 GB).
+INTEL_NAMES = {0xe20b: ("Intel Arc B580", 12288), 0xe20c: ("Intel Arc B570", 10240),
+               0xe211: ("Intel Arc Pro B60", 24576), 0xe212: ("Intel Arc Pro B50", 16384),
+               0xe223: ("Intel Arc Pro B70", 32768)}
+INTEL_TESTED = {0xe223}
+
+
+def intel_cards(root="/sys/class/drm"):
+    """the Intel GPUs with a render node (xe or i915 driver): Battlemage (device ids 0xe2xx) runs the Arc engine,
+    Alchemist (0x56xx) and integrated graphics do not"""
+    out = []
+    for d in sorted(glob.glob(os.path.join(root, "renderD*"))):
+        dv = os.path.join(d, "device")
+        try:
+            if open(os.path.join(dv, "vendor")).read().strip() != "0x8086":
+                continue
+            did = int(open(os.path.join(dv, "device")).read().strip(), 16)
+        except (OSError, ValueError):
+            continue
+        name, mib = INTEL_NAMES.get(did, (None, None))
+        drv = os.path.basename(os.path.realpath(os.path.join(dv, "driver")))
+        if 0xe200 <= did <= 0xe2ff:
+            ok, why = True, "Xe2 (Battlemage), Arc engine (preview: kindi arc)" + (
+                "" if did in INTEL_TESTED else "; untested device id")
+        elif 0x5690 <= did <= 0x56ff:
+            ok, why = False, "Arc A-series (Alchemist): the Arc engine needs Xe2 (Battlemage) 2-D block reads"
+        else:
+            ok, why = False, "integrated or unknown Intel GPU"
+        out.append({"index": len(out), "vendor": "intel", "name": name or "Intel GPU 0x%04x" % did,
+                    "device_id": "0x%04x" % did, "vram_mib": mib, "free_mib": None, "driver": drv,
+                    "render": "/dev/dri/" + os.path.basename(d), "bus": os.path.basename(os.path.realpath(dv)),
+                    "sm": None, "verdict": "arc" if ok else "no", "why": why})
+    return out
+
+
+def inventory(runner=None, driver_bw=None, amd_root="/sys/class/kfd/kfd/topology/nodes", drm_root="/sys/class/drm"):
     cards = nvidia_cards(runner, driver_bw)
     wsl = os.path.exists("/dev/dxg")
     if wsl:
         for c in cards:
             c["pcie"] = c["pcie"] or "wsl2"
-    return {"nvidia": cards, "amd": amd_cards(amd_root), "wsl2": wsl}
+    return {"nvidia": cards, "amd": amd_cards(amd_root), "intel": intel_cards(drm_root), "wsl2": wsl}
 
 
 def table(inv):
@@ -296,6 +342,10 @@ def table(inv):
     for c in inv["amd"]:
         rows.append(("amd%d" % c["index"], c["name"], c["gfx"], "%d MiB" % c["vram_mib"], "-", "-", "-", "-",
                      ("supported: " if c["verdict"] == "amd" else "not supported: ") + c["why"]))
+    for c in inv.get("intel", ()):
+        rows.append(("arc%d" % c["index"], c["name"], c["device_id"],
+                     "%d MiB" % c["vram_mib"] if c.get("vram_mib") else "?", "-", "-", "-", c.get("driver") or "-",
+                     ("supported: " if c["verdict"] == "arc" else "not supported: ") + c["why"]))
     if len(rows) == 1:
         return "no GPU found (or no driver): Kindi runs the Bonsai models on the CPU"
     w = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]

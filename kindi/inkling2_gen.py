@@ -14,11 +14,14 @@ the short-conv history and the sliding-window KV rings), so a prompt that contin
 reply (the client re-renders the assistant turn differently) goes back there and reads from that point."""
 import codecs
 import json
+import re
 import os
 import time
 import uuid
 
 import numpy as np
+
+from .oai import parallel_calls
 
 MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING = "<|message_model|>", "<|content_text|>", "<|content_thinking|>"
 INVOKE_JSON, INVOKE_TEXT, END_MESSAGE = "<|content_invoke_tool_json|>", "<|content_invoke_tool_text|>", "<|end_message|>"
@@ -46,7 +49,7 @@ def _lcp(a, b):
     return i
 
 
-def parse_call(header, body, names):
+def parse_call(header, body, names, call_id=None):
     """one tool call: the message header (the tool name) and its JSON body {"name": ..., "args": {...}} -> an OpenAI
     tool call, or None when it is not a call of an offered tool"""
     try:
@@ -64,16 +67,86 @@ def parse_call(header, body, names):
             return None
     if not isinstance(args, dict) or (names and name not in names):
         return None
-    return {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+    return {"id": call_id or "call_" + uuid.uuid4().hex[:24], "type": "function",
             "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+
+
+_NAME_RE = re.compile(r'"name"\s*:\s*"((?:[^"\\]|\\.)*)"')
+_ARGS_RE = re.compile(r'"(?:args|arguments)"\s*:\s*(?=\{)')
+
+
+class CallStream(object):
+    """the OpenAI tool_calls deltas of one call while its JSON body {"name": ..., "args": {...}} is written: the
+    first delta (id, type, name) once the name is known, then the text of the args object as it grows, up to its
+    closing brace (strings and nesting tracked). Arguments given as a JSON string are not streamed; the final
+    parse sends them (rest())."""
+
+    def __init__(self, index, header, names):
+        self.index, self.header, self.names = index, header.strip(), names
+        self.id = "call_" + uuid.uuid4().hex[:24]
+        self.body, self.started, self.a0, self.sent, self.done = "", False, -1, 0, False
+        self.depth, self.in_str, self.esc = 0, False, False
+
+    def feed(self, piece):
+        self.body += piece
+        out = []
+        if not self.started:
+            m = _NAME_RE.search(self.body)
+            name = json.loads('"%s"' % m.group(1)) if m else None
+            a = _ARGS_RE.search(self.body)
+            if name is None and a is not None:
+                name = self.header or None                 # (the name in the header only)
+            if name is None or (self.names and name not in self.names):
+                return out
+            self.started = True
+            out.append({"index": self.index, "id": self.id, "type": "function",
+                        "function": {"name": name, "arguments": ""}})
+        if self.a0 < 0:
+            a = _ARGS_RE.search(self.body)
+            if a is None:
+                return out
+            self.a0 = self.sent = a.end()
+        if self.done:
+            return out
+        end = len(self.body)
+        for i in range(self.sent, len(self.body)):
+            c = self.body[i]
+            if self.in_str:
+                if self.esc:
+                    self.esc = False
+                elif c == "\\":
+                    self.esc = True
+                elif c == '"':
+                    self.in_str = False
+            elif c == '"':
+                self.in_str = True
+            elif c in "{[":
+                self.depth += 1
+            elif c in "}]":
+                self.depth -= 1
+                if self.depth == 0:
+                    end, self.done = i + 1, True
+                    break
+        if end > self.sent:
+            out.append({"index": self.index, "function": {"arguments": self.body[self.sent:end]}})
+            self.sent = end
+        return out
+
+
+def _key(call):
+    """a parsed call as (name, arguments): two calls with the same key are the same call"""
+    f = call.get("function") or {}
+    return f.get("name"), f.get("arguments")
 
 
 class Reply(object):
     """sorts the reply's tokens into reasoning, text and tool calls, one token at a time. feed() returns the pieces to
     stream as (kind, text); ended is True after a token that ends the reply."""
 
-    def __init__(self, tok, names):
+    def __init__(self, tok, names, stream_calls=False):
         self.tok, self.names = tok, names
+        self.stream_calls = stream_calls  # tool calls also as ("tool_call", OpenAI delta) pieces while written
+        self.cs, self.n_streams = None, 0
         self.sid = {s: tok.sid[s] for s in (MESSAGE_MODEL, CONTENT_TEXT, CONTENT_THINKING, INVOKE_JSON, END_MESSAGE)
                     + TURN_ENDS + (INVOKE_TEXT,) if s in tok.sid}
         self.ends = {self.sid[s] for s in TURN_ENDS if s in self.sid}
@@ -99,16 +172,24 @@ class Reply(object):
             return []
         if t in (s.get(INVOKE_JSON), s.get(INVOKE_TEXT)):
             self.kind, self.body = "call", ""
+            self.cs = CallStream(self.n_streams, self.header, self.names) if self.stream_calls else None
             return []
         if t == s.get(END_MESSAGE):
+            out = []
             if self.kind == "call":
-                c = parse_call(self.header, self.body, self.names)
+                cs = self.cs if (self.cs is not None and self.cs.started) else None
+                c = parse_call(self.header, self.body, self.names, call_id=cs.id if cs else None)
                 if c is not None:
                     self.calls.append(c)
+                    if cs is not None and cs.a0 < 0:     # (arguments as a JSON string: sent whole, now)
+                        out.append(("tool_call", {"index": cs.index, "function": {"arguments": c["function"]["arguments"]}}))
                 else:
                     self.bad.append(self.header + self.body)
+                if cs is not None:
+                    self.n_streams += 1
+                self.cs = None
             self.kind = "between"
-            return []
+            return out
         if t in self.tok.special:
             return []                 # another control token: not text
         piece = self.dec.decode(self.tok.decode_bytes(t))
@@ -116,6 +197,8 @@ class Reply(object):
             self.header += piece
         elif self.kind == "call":
             self.body += piece
+            if self.cs is not None and piece:
+                return [("tool_call", d) for d in self.cs.feed(piece)]
         elif self.kind in ("text", "reasoning") and piece:
             return [(self.kind, piece)]
         return []
@@ -123,13 +206,17 @@ class Reply(object):
 
 class InklingBackend(object):
     name = "Inkling"
+    repeat_logits = False
+    repeat_prompt = None
 
-    def __init__(self, man, cfg, log=print):
-        from .inkling2 import Engine
+    def __init__(self, man, cfg, log=print, engine=None):
         from .inkling2_tokenizer import Inkling2Tokenizer
         self.log = log
         self.path = man["model_path"]
-        self.eng = Engine(self.path, ctx=int(cfg["ctx"]), log=log)
+        if engine is None:                 # (engine: another engine with this interface, e.g. kindi/arc/inkserve.py)
+            from .inkling2 import Engine
+            engine = Engine(self.path, ctx=int(cfg["ctx"]), log=log)
+        self.eng = engine
         self.tok = Inkling2Tokenizer(self.eng.gguf.kv)
         self.tok.tokens = self.tok.vocab
         self.tok.stop_ids = {self.tok.sid[s] for s in TURN_ENDS if s in self.tok.sid}
@@ -137,6 +224,8 @@ class InklingBackend(object):
         self.cached = []              # the tokens in the engine, in order
         self.snap = []                # the prompt whose end state is copied (engine.snapshot)
         self.snap_state = None
+        self.earlier_snap = []
+        self.earlier_state = None
         # parked conversations (0.9): another client's prompt does not throw the last conversation away. The state of a
         # conversation (K/V rows, sliding-window rings, short-conv history) goes to a host buffer when another one
         # takes the engine, and comes back when a prompt continues it. KINDI_INKLING_PARK_MB is the host RAM for all
@@ -159,8 +248,17 @@ class InklingBackend(object):
             try:
                 self.eng.attach_dspark_gpu(draft)
                 self.spec = True
+                # (DFlash 2 drafts a block of 8, but verifying 8 tokens costs ~2.8 steps on a 3090: k=3 was fastest,
+                # 12-01 session 8, so both drafters keep the default)
             except Exception as e:  # noqa: BLE001 - drafting is optional; plain decoding goes on
                 self.log("Inkling: no speculative decoding (%s)" % e)
+        repeat_available = getattr(self.eng, "repeat_checkpoint_available", None)
+        repeat_mode = os.environ.get("KINDI_INKLING_REPEAT_LOGITS", "auto")
+        repeat_selected = repeat_mode == "1" or (repeat_mode == "auto" and not self.spec)
+        self.repeat_logits = (repeat_selected and repeat_available is not None
+                              and repeat_available(automatic=repeat_mode == "auto"))
+        if self.repeat_logits:
+            self.log("Inkling: GPU exact-repeat checkpoint enabled")
         if os.environ.get("KINDI_INKLING_SELFCHECK", "1") != "0":
             self.selfcheck()
 
@@ -177,14 +275,24 @@ class InklingBackend(object):
             except ValueError:
                 effort = effort.strip().lower()
         thinking = kw.get("enable_thinking", req.get("enable_thinking", True)) is not False
-        return render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
+        text = render(self.path, req.get("messages") or [], tools=tools, enable_thinking=thinking,
                       reasoning_effort=effort)
+        if not thinking and not tools:
+            # thinking off: the reply starts in the text channel (the model writes no thought message at all). Not with
+            # tools: a tool call is its own model message (<|message_model|>NAME<|content_invoke_tool_json|>...), so a
+            # forced text channel would leave the model no way to call one (the template's effort 0 still applies)
+            text += MESSAGE_MODEL + CONTENT_TEXT
+        return text
 
     def _draft_path(self, man):
         p = os.environ.get("KINDI_INKLING_DRAFT") or man.get("draft_path")
         if p:
             return p if os.path.exists(p) else None
         d = os.path.dirname(os.path.abspath(self.path))
+        # a DFlash 2 folder (config.json + model.safetensors) next to the model wins over a DSpark GGUF
+        for sub in ("dflash2", "Inkling-2-Mini-DFlash2"):
+            if os.path.isfile(os.path.join(d, sub, "model.safetensors")):
+                return os.path.join(d, sub)
         try:
             hits = sorted(f for f in os.listdir(d) if f.startswith("dspark-") and f.endswith(".gguf"))
         except OSError:
@@ -195,12 +303,24 @@ class InklingBackend(object):
         """bring the engine to the end of ids, reusing what it holds; returns (greedy next token, logits of the last
         position or None, reused tokens)"""
         eng = self.eng
+        repeat = self.repeat_prompt
+        if repeat is not None and not spec and repeat[0] == ids and repeat[1] == want_logits:
+            if eng.repeat_checkpoint(len(ids), save=False):
+                self.cached = list(ids)
+                return repeat[2], repeat[3], len(ids)
+            self.cached = []  # the ordinary pre-last snapshot can recover after a failed restore
+        self.repeat_prompt = None  # a different request can overwrite the shared global KV rows
         if self.cached and _lcp(self.cached, ids) == len(self.cached) and len(self.cached) < len(ids):
             start = len(self.cached)                       # the prompt continues the engine's tokens
         elif self.snap and _lcp(self.snap, ids) == len(self.snap) and len(self.snap) < len(ids):
             eng.restore(self.snap_state)                   # the prompt continues the last prompt
             start = len(self.snap)
+        elif self.earlier_snap and _lcp(self.earlier_snap, ids) == len(self.earlier_snap) < len(ids):
+            eng.restore(self.earlier_state)
+            start = len(self.earlier_snap)
         else:
+            self.earlier_snap = []
+            self.earlier_state = None
             hit = self._best_parked(ids) if self.park_max else None
             if self.park_max:
                 self._park_active(keep=hit[0] if hit else None)
@@ -212,12 +332,40 @@ class InklingBackend(object):
         self.cached = []                                   # (until the read is done)
         body, last = ids[start:-1], ids[-1]
         if body:
+            busy = getattr(self, "_busy", None)
+            if busy is not None:
+                busy.update(cached=start, read=0)
+            done = (lambda n: busy.update(read=n)) if busy is not None else None
             if spec:
-                eng.ds_prefill(body, start)                # (also fills the draft head's cache)
+                eng.ds_prefill(body, start, progress=done)  # (also fills the draft head's cache)
             else:
-                eng.prefill(body, start)
+                read_body = getattr(eng, "prefill_body", eng.prefill)
+                body_start = start
+                # Leave a tail before the regular end snapshot.
+                if getattr(eng, "edit_prefix", False):
+                    batch = getattr(eng, "checkpoint_batch", eng.maxb)
+                    prefix = (len(body) - 1) // batch * batch
+                    if prefix and start + prefix >= 4096:
+                        checkpoint_read = getattr(eng, "prefill_with_checkpoint", None)
+                        if checkpoint_read is None:
+                            read_body(body[:prefix], start, progress=done)
+                            checkpoint = eng.snapshot("early")
+                            body_start = start + prefix
+                            body = body[prefix:]
+                            done = (lambda n: busy.update(read=prefix + n)) if busy is not None else None
+                        else:
+                            checkpoint = checkpoint_read(body, start, prefix, progress=done)
+                            body = ()
+                        if checkpoint is not None:
+                            self.earlier_state = checkpoint
+                            self.earlier_snap = list(ids[:start + prefix])
+                if body:
+                    read_body(body, body_start, progress=done)
         else:
             eng.pos = start
+        # the state before the last token is the one kept (engine.snapshot): a later prompt that continues ids[:-1],
+        # including the same prompt again, goes back there and reads only its new tokens (at least the last one)
+        self.snap_state, self.snap = eng.snapshot(), list(ids[:-1])
         if spec:
             row, greedy = None, eng.ds_prefill([last])     # one token, as step() reads it
         elif want_logits:
@@ -227,7 +375,12 @@ class InklingBackend(object):
             row = None
             greedy = eng.step(last)
         self.cached = list(ids)
-        self.snap_state, self.snap = eng.snapshot(), list(ids)
+        if self.repeat_logits and not spec:
+            if eng.repeat_checkpoint(len(ids), save=True):
+                self.repeat_prompt = (list(ids), want_logits, greedy, None if row is None else row.copy())
+            else:
+                self.repeat_logits = False
+                self.log("Inkling: GPU exact-repeat checkpoint unavailable")
         return greedy, row, start
 
     # ---- parked conversations
@@ -336,6 +489,8 @@ class InklingBackend(object):
         row = eng.forward_logits([ids[-1]])[-1]           # the sampling path: the same first token
         eng.reset()
         self.cached, self.snap = [], []
+        self.earlier_snap, self.earlier_state = [], None
+        self.repeat_prompt = None
         ok = a == b and len(set(a)) > 3 and int(np.argmax(row)) == a[0]
         if not ok:
             raise RuntimeError("Inkling self-check failed: %s / %s (logits argmax %d)" % (a, b, int(np.argmax(row))))
@@ -370,11 +525,11 @@ class InklingBackend(object):
         if isinstance(stop, str):
             stop = [stop]
         repeat_stop = True if str(cfg.get("repeat_stop")) == DEFAULTS.get("repeat_stop") else bool(int(cfg["repeat_stop"]))
-        parallel = bool(req.get("parallel_tool_calls", False))
+        parallel = parallel_calls(req)    # several calls unless the client sets parallel_tool_calls false
         seed = req.get("seed")
         rng = np.random.RandomState(seed if seed is not None else int(time.time() * 1000) % 2 ** 31)
         names = {(t.get("function") or t).get("name") for t in tools} if tools else set()
-        reply = Reply(self.tok, names)
+        reply = Reply(self.tok, names, stream_calls=bool(tools) and bool(req.get("_stream_tool_deltas")))
         started = time.time()
         K.busy.update(active=True, phase="prompt", prompt_tokens=len(ids), cached=0, read=0, generated=0,
                       started=started)
@@ -384,12 +539,14 @@ class InklingBackend(object):
         reuse = 0
         spec_it, fed, spec_st = None, [], {}
         try:
+            # live read progress for /health: tokens of the prompt computed so far (reused ones not counted)
+            self._busy = K.busy
             use_spec = self.spec and not want_logits
             greedy, row, reuse = self._read(ids, want_logits, spec=use_spec)
             if use_spec:
                 fed, spec_st = [], {}
                 spec_it = self.eng.ds_tokens(greedy, max_new, k=self.spec_k, stats=spec_st, fed=fed)
-            K.busy.update(read=len(ids), cached=reuse, phase="generating")
+            K.busy.update(read=len(ids) - reuse, cached=reuse, phase="generating")
             prompt_done = time.time()
             for n in range(max_new):
                 if cancel is not None and cancel.is_set():
@@ -413,11 +570,16 @@ class InklingBackend(object):
                     finish = "stop"
                     break
                 full = spec_it is None and self.eng.pos >= self.eng.ctx
-                if spec_it is None and n + 1 < max_new and not full:
+                advance = spec_it is None and n + 1 < max_new and not full
+                early_first = advance and n == 0 and reuse == len(ids) and not tools and not stop
+                if advance and not early_first:
                     greedy, row = self._next(token, want_logits)
                     self.cached.append(token)
                 hit = False
                 for kind, part in pieces:
+                    if kind == "tool_call":           # (a delta of a tool call being written; not text)
+                        yield kind, part
+                        continue
                     text += part
                     got[kind].append(part)
                     yield kind, part
@@ -426,10 +588,26 @@ class InklingBackend(object):
                     finish = "stop"
                     break
                 if reply.calls and reply.kind == "between" and not parallel:
-                    finish = "stop"           # one call per reply unless the client asks for parallel calls
+                    finish = "stop"           # one call per reply: the client set parallel_tool_calls false
+                    break
+                if parallel and len(reply.calls) > 1 and reply.kind == "between" and _key(reply.calls[-1]) in \
+                        [_key(c) for c in reply.calls[:-1]]:
+                    # a call that repeats an earlier one ends the reply. A call already streamed as deltas stays
+                    # (the client has it); otherwise the repeat is dropped
+                    if not reply.stream_calls:
+                        reply.calls.pop()
+                    self.log("Inkling: a call repeated an earlier one; stopped after the calls")
+                    finish = "stop"
                     break
                 if full:
                     break
+                # Exact prompt replay already has the first token. Stream it before running the next step.
+                if early_first:
+                    if cancel is not None and cancel.is_set():
+                        finish = "stop"
+                        break
+                    greedy, row = self._next(token, want_logits)
+                    self.cached.append(token)
         finally:
             K.busy["active"] = False
             if spec_it is not None:

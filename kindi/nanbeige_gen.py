@@ -83,10 +83,19 @@ def parse_calls(text, tools):
                 continue                      # a required parameter is missing: not a complete call
         else:
             try:
-                j = json.loads(body)
-                name, args = j.get("name"), j.get("arguments", {})
+                try:
+                    j = json.loads(body)
+                except ValueError:
+                    if not body.startswith("{{"):
+                        raise
+                    j = json.loads(body[1:-1] if body.endswith("}}}") else body[1:])    # a small model doubles the braces
             except ValueError:
+                # the slips of the JSON form (Qwen3 8B, kbench 12-12): \' and \$ escapes, the object's last } left out
+                from .native_calls import loads_lenient
+                j = loads_lenient(body)
+            if not isinstance(j, dict):
                 continue
+            name, args = j.get("name"), j.get("arguments", {})
         if name:
             calls.append({"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
                           "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
@@ -238,6 +247,8 @@ class NanbeigeBackend(object):
             raise ContextOverflow(len(ids), self.eng.ctx)
         if req.get("_kindi_check"):                       # Kindi.check_prompt(): the prompt is valid, nothing to run
             return ids
+        from .textmatch import apply as _text_match       # the cached prefix found by its text (re-tokenised replies)
+        ids = _text_match(self, ids, [self.cached], self.tok, log=self.log)
         g = lambda k, d: d if req.get(k) is None else req.get(k)  # noqa: E731
         temperature = float(g("temperature", cfg["temperature"]))
         top_p = float(g("top_p", cfg["top_p"]))

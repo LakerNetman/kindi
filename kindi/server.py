@@ -10,12 +10,13 @@ import uuid
 
 import numpy as np
 
-from . import COMMIT, __version__, apierr, chat
+from . import COMMIT, __version__, apierr, chat, gputel, identity
 from .api import responses as responses_api
+from . import cachestats
 from .cache import Cancelled, Runner
 from .constrained import STRUCTURED_TYPES, is_structured
 from .engine import EOS
-from .oai import RequestError
+from .oai import RequestError, parallel_calls
 from .sampling import Sampler
 
 
@@ -159,6 +160,28 @@ def _two_cards():
     except Exception:
         return False
 
+def slots_ignored(variant, has_slots, env=None):
+    """the start-up line when KINDI_SLOTS (or --slots) asks for more than one decode slot and the engine has none
+    (#89: the setting did nothing, silently); None when nothing was asked or the engine has slots"""
+    env = os.environ if env is None else env
+    try:
+        n = int(env.get("KINDI_SLOTS", "1") or 1)
+    except ValueError:
+        return None
+    if n <= 1 or has_slots:
+        return None
+    return "KINDI_SLOTS=%d ignored: the %s engine has no decode slots (one request at a time)" % (n, variant)
+
+
+def _text_match(owner, T, cache, tok):
+    """the prompt with its cached prefix found by text (kindi/textmatch.py): cache (a Runner or a G4Cache) holds
+    .tokens and .parked; T when off or nothing to find"""
+    from . import textmatch
+    cands = [getattr(cache, "tokens", None)] + [P.get("tokens") for P in getattr(cache, "parked", None) or []
+                                                 if isinstance(P, dict)]
+    return textmatch.apply(owner, T, [c for c in cands if c], tok, log=getattr(owner, "log", None))
+
+
 class Kindi(object):
     """Engine + tokenizer + cache + sampler, shared by the HTTP layer and `kindi chat`."""
 
@@ -184,6 +207,11 @@ class Kindi(object):
             self.variant = "nanbeige"
             self.nanbeige = NanbeigeBackend(man, cfg, log=log)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_dense":         # Llama 3.x, Qwen2, Qwen3 (kindi/dense_gen.py)
+            from .dense_gen import DenseBackend
+            self.variant = "dense"
+            self.nanbeige = DenseBackend(man, cfg, log=log)       # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_kq":            # BPE models on the Nanbeige kernels (MiniCPM5, LFM3)
             from .kq_gen import KQBackend
             self.variant = "kq"
@@ -202,6 +230,21 @@ class Kindi(object):
             from .lightning_gen import LightningBackend
             self.variant = "lightning"
             self.nanbeige = LightningBackend(man, cfg, log=log)   # (the same backend interface as Nanbeige's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_arc":           # Qwen3.8-27B / Qwen3.6-35B-A3B / Ornith on the Arc engine
+            from .arc.backend import ArcBackend
+            self.variant = "arc"
+            self.nanbeige = ArcBackend(man, cfg, log=log)         # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_vulkan":        # Ternary-Bonsai on the Vulkan engine (experimental)
+            from .vk.backend import VulkanBackend
+            self.variant = "vulkan"
+            self.nanbeige = VulkanBackend(man, cfg, log=log)      # (the backend interface of Lightning's)
+            self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
+        elif man.get("backend") == "kindi_arc_inkling":   # Inkling 2 Mini on the Intel Arc engine (kindi/arc/inkling.py)
+            from .arc.inkserve import backend as arc_inkling
+            self.variant = "inkling2"
+            self.nanbeige = arc_inkling(man, cfg, log=log)        # (InklingBackend over the Arc engine)
             self.eng, self.tok, self.runner, self.sample = self.nanbeige.eng, self.nanbeige.tok, None, None
         elif man.get("backend") == "kindi_inkling2":      # Inkling 2 Mini (looped MoE; kindi/inkling2.py)
             from .inkling2_gen import InklingBackend
@@ -244,6 +287,10 @@ class Kindi(object):
         self.slot_views = None
         if getattr(self.eng, "slots", None) is not None:
             self._make_slots(cfg, log)
+        else:
+            note = slots_ignored(self.variant, False)
+            if note:
+                log(note)
 
     # ------------------------------------------------------------------ decode slots (F7, kindi/slots.py)
     def _make_slots(self, cfg, log):
@@ -385,6 +432,7 @@ class Kindi(object):
         if len(ids)>=self.eng.ctx:
             raise ContextOverflow(len(ids),self.eng.ctx)
         if req.get("_kindi_check"): return ids            # check_prompt(): the prompt is valid, nothing to run
+        ids=_text_match(self,ids,getattr(self,"g4cache",None),self.tok)
         self.eng.shortlist=cfg["fast_clusters"] if self.head_mode()=="fast" and self.eng.fast_centroids is not None else 0
         max_new=int(req.get("max_tokens") or req.get("max_completion_tokens") or cfg["max_tokens"])
         max_new=max(1,min(max_new,self.eng.ctx-len(ids)))
@@ -429,8 +477,8 @@ class Kindi(object):
             # inside a tool call, only tokens that keep the call syntax valid are sampled (as llama.cpp's grammar does)
             grammar=gemma4_tools.CallGrammar([(t.get("function") or t).get("name") for t in tools]) if tools else None
             call_open=self.tok.ids.get(gemma4_tools.CALL_OPEN)
-            parallel=bool(req.get("parallel_tool_calls",False))
-            gst=None
+            parallel=parallel_calls(req)      # several calls unless the client sets false; a repeated call ends the reply
+            gst=None; seen=0; repeated=False
             for n in range(max_new):
                 if cancel is not None and cancel.is_set():
                     finish="stop"; break
@@ -486,8 +534,14 @@ class Kindi(object):
                         gst=grammar.advance(gst,self._g4_text(token))
                         if grammar.done(gst):
                             gst=None
-                            if not parallel:               # one call per reply, as llama.cpp without parallel_tool_calls
+                            if not parallel:               # one call per reply: the client set parallel_tool_calls false
                                 finish="stop"; break
+                            keys=[(c["function"]["name"],c["function"]["arguments"])
+                                  for c in gemma4_tools.split_reply((gemma4_tools.THINK_OPEN+"thought\n" if thinking_open else "")
+                                                                   +"".join(content))[2]]
+                            if len(keys)>seen and len(set(keys))<len(keys):
+                                repeated=True; finish="stop"; break   # a call that repeats an earlier one ends the reply
+                            seen=len(keys)
             self.busy["active"]=False
         except BaseException:
             self.busy["active"]=False
@@ -501,6 +555,13 @@ class Kindi(object):
         raw=(gemma4_tools.THINK_OPEN+"thought\n" if thinking_open else "")+"".join(content)
         reply,reasoning,calls=gemma4_tools.split_reply(raw)
         if not tools and calls: reply,calls=raw.strip(),[]
+        if repeated:                       # the repeat itself is dropped
+            keep,keys=[],set()
+            for c in calls:
+                k=(c["function"]["name"],c["function"]["arguments"])
+                if k not in keys: keys.add(k); keep.append(c)
+            calls=keep
+            self.log("Gemma 4: a call repeated an earlier one; stopped after the calls")
         if tools and not calls and gemma4_tools.CALL_CLOSE in raw:
             self.log("Gemma 4: call markup but no call parsed; the reply starts %r"%raw[:160])
         if calls: finish="tool_calls"
@@ -662,6 +723,9 @@ class Kindi(object):
             raise ContextOverflow(len(T), ctx)
         if req.get("_kindi_check"):                       # check_prompt(): the prompt is valid, nothing to run
             return T
+        nT = len(T)
+        T = _text_match(self, T, self.runner, self.tok)
+        Tb = T[:max(0, min(len(T), len(Tb) + len(T) - nT))]       # (only the matched prefix changes its split)
         fast = self.head_mode() == "fast"
         if fast and self.eng.hsl is None:
             fast = False
@@ -935,6 +999,8 @@ def _note_last(info, t0, t_first):
     LAST.update(prompt_tokens=int(u.get("prompt_tokens") or 0), prompt_new=new, tokens=n,
                 prompt_s=round(ps, 3), write_s=round(gs, 3), prompt_tps=round(new / ps, 1) if ps > 0 and new > 0 else 0.0,
                 write_tps=round(wt, 2), finished=round(now, 1))
+    # the DeepSeek server's names for the same numbers (Kindi Monitor reads either)
+    LAST.update(prefill_s=LAST["prompt_s"], prefill_tok_s=LAST["prompt_tps"], decode_tok_s=LAST["write_tps"])
 
 
 def run_generate(K, req, cancel, prio):
@@ -950,8 +1016,13 @@ def run_generate(K, req, cancel, prio):
                 t_first = time.time()
             if item[0] == "done":
                 done = True
+                if not parallel_calls(req) and len(item[1].get("tool_calls") or []) > 1:
+                    # parallel_tool_calls false: one call per reply on every engine (Lightning, Inkling and Gemma 4
+                    # also stop writing after it)
+                    item = ("done", dict(item[1], tool_calls=item[1]["tool_calls"][:1]))
                 try:
                     _note_last(item[1], t0, t_first)
+                    cachestats.note(K, item[1])
                 except Exception:  # noqa: BLE001 - telemetry only
                     pass
             yield item
@@ -1090,16 +1161,26 @@ def create_app(cfg, log=print):
         views = getattr(K, "slot_views", None) or [K]
         each = [_busy(v.busy) for v in views]
         busy = next((e for e in each if e), None)
-        return dict({"ok": True, "kindi": __version__, "commit": COMMIT, "model": model_id, "ctx": K.eng.ctx, "lora": getattr(K.eng, "lora_hash", None) or K.adapters(),
+        bv = next((v.busy for v in views if v.busy.get("active")), None)
+        # live progress with the DeepSeek server's names: the prompt's tokens, those read so far, those reused
+        state = ({"phase": bv["phase"], "prompt": bv["prompt_tokens"], "computed": bv["read"], "cached": bv["cached"],
+                  "generated": bv["generated"], "elapsed_s": round(time.time() - bv["started"], 1)}
+                 if bv else {"phase": "idle"})
+        out = dict({"ok": True, "kindi": __version__, "commit": COMMIT, "model": model_id, "ctx": K.eng.ctx, "lora": getattr(K.eng, "lora_hash", None) or K.adapters(),
+                     "state": state,
                      "head": K.head_active(), "uptime_s": round(time.time() - K.t0), "busy": busy, "stats": K.stats,
                      "drafting": K.drafting(), "queue": dict(SCHED.counts(), yields=getattr(K, "yields", 0),
                                                             **(adm[-1].stats() if adm else {})),
                      "slots": {"n": len(views), "busy": sum(1 for e in each if e),
                                "each": [e or {"phase": "idle"} for e in each]},
-                     "last": dict(LAST) or None,
+                     "last": dict(LAST) or None, "prompt_cache": cachestats.health(),
                      "gpu_free_mib": round(free / 1048576.0), "gpu_total_mib": round(total / 1048576.0),
                      "device": "gpu" if on_gpu else "cpu"}, **card, **{k: v for k, v in _extra().items()
                                                                       if k not in card})
+        out.update(identity.fields())   # one id per server process: a monitor groups its addresses by it
+        if out.get("device") == "gpu":   # the card's name, use, memory, temperature and power (absent when unknown)
+            out.update({k: v for k, v in gputel.for_card(out.get("gpu_pci"), out.get("gpu_uuid")).items() if k not in out})
+        return out
 
     def _extra():
         """a backend's own /health fields (Flash-Next: its card fields, PyTorch not CuPy, and the expert numbers)"""
@@ -1243,8 +1324,19 @@ def create_app(cfg, log=print):
                     mine["started"] = True
                     yield chunk({"role": "assistant", "content": ""})
                     held, in_call = "", False
+                    streamed = set()                  # ids of tool calls already sent as deltas (B6)
                     try:
-                        for kind, val in run_generate(V, req, cancel, prio):
+                        # a backend that can (Inkling) streams each tool call as OpenAI deltas while it is written
+                        sreq = dict(req, _stream_tool_deltas=True) if req.get("tools") else req
+                        for kind, val in run_generate(V, sreq, cancel, prio):
+                            if kind == "tool_call":
+                                if held and not in_call and not streamed:
+                                    yield chunk({"content": held})    # text held back before the first call
+                                    held = ""
+                                if val.get("id"):
+                                    streamed.add(val["id"])
+                                yield chunk({"tool_calls": [val]})
+                                continue
                             if kind == "reasoning":
                                 yield chunk({"reasoning_content": val})
                             elif kind == "text":
@@ -1266,10 +1358,11 @@ def create_app(cfg, log=print):
                                 info = val
                                 if info["tool_calls"] and held and not in_call:
                                     yield chunk({"content": held})        # text held back before the calls
-                                if info["tool_calls"]:
-                                    yield chunk({"tool_calls": [dict(tc, index=i)
-                                                                for i, tc in enumerate(info["tool_calls"])]})
-                                elif held:
+                                rest = [dict(tc, index=len(streamed) + j) for j, tc in
+                                        enumerate(c for c in info["tool_calls"] if c.get("id") not in streamed)]
+                                if rest:
+                                    yield chunk({"tool_calls": rest})
+                                elif held and not info["tool_calls"]:
                                     # also an unfinished call (cut off by max_tokens): send its raw text, do not drop it
                                     yield chunk({"content": held})
                                 inc = (req.get("stream_options") or {}).get("include_usage")
@@ -1544,6 +1637,10 @@ def create_app(cfg, log=print):
             return JSONResponse(tr.failed[1], status_code=tr.failed[0])
         return tr.object()
 
+    # Saved sessions (1.0 R1, kindi/kvsave.py): /v1/kv/save, /v1/kv/restore, /v1/kv, DELETE /v1/kv/{key}
+    from . import kvsave
+    kvsave.add_routes(app, K, cfg, _auth, _err, lambda: GPU_THREAD, log=log)
+
     # Chat sessions (REQ-0016): the host-only store `kindi chat` records and the `kindi sessions` CLI reads.
     # These routes never touch the engine, the GPU or the prompt cache.
     from .sessions import STATUSES as SESSION_STATUSES
@@ -1706,4 +1803,5 @@ def serve(cfg, log=print):
     import uvicorn
     app = create_app(cfg, log)
     log("serving on http://%s:%d/v1 (model %s)" % (cfg["host"], cfg["port"], cfg["model_name"]))
+    log("pack %s, selected by %s" % (cfg["pack"], cfg.get("pack_source", "?")))
     uvicorn.run(app, host=cfg["host"], port=int(cfg["port"]), log_level="warning")

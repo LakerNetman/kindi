@@ -16,7 +16,7 @@ The cuda image holds two Pythons. Python 3.6 with CuPy 9.6 and NVRTC 10.2 runs t
 Nanbeige, Inkling, Lightning and the rest) on every card from Kepler on, with the 470 driver too. A venv with Python 3.11
 and PyTorch for CUDA 12.4 (NVRTC 12.4) runs the qwen engines (Flash-Next, Qwen3.6-35B-A3B, Ornith-1.5, Qwen3.8-27B).
 The entry point picks the Python by the model: a qwen GGUF or pack starts the second Python, if the driver supports
-CUDA 12 and every visible card is Pascal (sm_60) to Hopper (sm_90). Otherwise it stops with one line that names the
+CUDA 12 and every visible card is Maxwell (sm_50) to Hopper (sm_90). Otherwise it stops with one line that names the
 reason. Each path logs the NVRTC it uses.
 
 KINDI_VERIFY_ON_START=1 runs `kindi verify` once for each pack and kind of GPU before the server starts, and stops
@@ -252,8 +252,8 @@ def _opt(args, name):
 
 
 def qwen_target(args, spec, data):
-    """the command runs a qwen-family model (the PyTorch engines): a qwen GGUF (KINDI_MODEL or kindi convert) or a pack
-    with the kindi_qwen4exp backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
+    """the command runs a model of the PyTorch engines (qwen family, or the dense families of kindi_dense): such a GGUF
+    (KINDI_MODEL or kindi convert) or a pack with the kindi_qwen4exp / kindi_dense backend (--pack or KINDI_PACK). Anything that cannot be read stays on the CuPy path, which
     reports its own error."""
     try:
         from .gguf import GGUF
@@ -264,15 +264,21 @@ def qwen_target(args, spec, data):
         elif spec and "--pack" not in args:
             gguf = resolve(spec, data)[1]
         if gguf:
-            return os.path.isfile(gguf) and is_qwen4exp(GGUF(gguf))
+            if not os.path.isfile(gguf):
+                return False
+            g = GGUF(gguf)
+            if is_qwen4exp(g):
+                return True
+            from .convert import choose_backend        # the dense-family engine (kindi_dense) runs on PyTorch too
+            return choose_backend(g) == "dense"
         man = _manifest(_opt(args, "--pack") or os.environ.get("KINDI_PACK", "/data/pack")) or {}
-        return man.get("backend") == "kindi_qwen4exp"
+        return man.get("backend") in ("kindi_qwen4exp", "kindi_dense")
     except Exception:                             # noqa: BLE001
         return False
 
 
 def new_path_refusal():
-    """None when the qwen path can run here (a driver for CUDA 12 and Pascal to Hopper cards, or no card: the CPU
+    """None when the qwen path can run here (a driver for CUDA 12 and Maxwell to Hopper cards, or no card: the CPU
     engine), else the reason in one line"""
     try:
         cu = ctypes.CDLL("libcuda.so.1")
@@ -294,8 +300,8 @@ def new_path_refusal():
         cu.cuDeviceGetAttribute(ctypes.byref(b), 76, d)       # ... _MINOR
         cu.cuDeviceGetName(name, 100, d)
         sm = a.value * 10 + b.value
-        if sm < 60:
-            return ("card %d (%s) is sm_%d; the qwen engines need Pascal (sm_60) or newer"
+        if sm < 50:            # Maxwell is in: the image's PyTorch 2.6 (cu124) has sm_50 kernels and qx_gpu emulates dp4a
+            return ("card %d (%s) is sm_%d; the qwen engines need Maxwell (sm_50) or newer"
                     % (i, name.value.decode(errors="replace"), sm))
         if sm >= 100:
             return ("card %d (%s) is sm_%d; the image's PyTorch (CUDA 12.4) has no kernels for it: use "
