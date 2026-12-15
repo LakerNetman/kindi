@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The Bonsai 2B, 4B and 9B stopped with `CUDA_ERROR_INVALID_PTX` on sm_80 and later cards in the CUDA image, where
+  NVRTC 10.2 cannot build the int8 prompt kernels for the card (#113). The engine now logs one line and reads prompts
+  with the fp32 kernels, as with `KINDI_CHUNK_MMA=0`. Seen on an RTX 3050 Laptop and an RTX A1000.
+
 ## 1.1.3 (2026-12-14)
 
 - The native installers for Intel Arc, AMD without Docker and Flash-Next stopped in 1.1.2 because a file was missing.

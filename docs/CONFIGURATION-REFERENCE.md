@@ -200,19 +200,19 @@ variables, and are therefore not listed twice here.
 | `KINDI_CC` | `clang` or `"clang" if os.name == "nt" else "gcc"` or `"gcc" if os.name != "nt" else "clang"` | `kindi/caps.py:279` (+5 more) |
 | `KINDI_CHUNK` | `256` or `"512" if all(f16_prompt(s.card) for s in eng.cards) else "256"` or `512` or `"256" if major >= 5 else "128"` | `kindi/chunk.py:118` (+3 more) |
 | `KINDI_CHUNK_ATT` | `flash` | `kindi/chunk.py:494` |
-| `KINDI_CHUNK_ATTN_MMA` | `1` | `kindi/chunk1.py:32` |
-| `KINDI_CHUNK_GDN4` | `0` | `kindi/chunk1.py:53` |
-| `KINDI_CHUNK_GDN4W` | `0` | `kindi/chunk1.py:56` |
-| `KINDI_CHUNK_GDNP` | `1` | `kindi/chunk1.py:54` |
+| `KINDI_CHUNK_ATTN_MMA` | `1` | `kindi/chunk1.py:62` |
+| `KINDI_CHUNK_GDN4` | `0` | `kindi/chunk1.py:76` |
+| `KINDI_CHUNK_GDN4W` | `0` | `kindi/chunk1.py:79` |
+| `KINDI_CHUNK_GDNP` | `1` | `kindi/chunk1.py:77` |
 | `KINDI_CHUNK_MIN` | `32` | `kindi/chunk.py:556` (+1 more) |
-| `KINDI_CHUNK_MMA` | `mma_default` | `kindi/chunk1.py:30` |
-| `KINDI_CHUNK_PROF` | (unset) | `kindi/chunk1.py:186` |
-| `KINDI_CHUNK_Q32` | `q32_default` | `kindi/chunk1.py:48` |
+| `KINDI_CHUNK_MMA` | `mma_default` | `kindi/chunk1.py:33` |
+| `KINDI_CHUNK_PROF` | (unset) | `kindi/chunk1.py:209` |
+| `KINDI_CHUNK_Q32` | `q32_default` | `kindi/chunk1.py:71` |
 | `KINDI_CHUNK_Q8` | `1` | `kindi/chunk.py:254` |
 | `KINDI_CHUNK_SPLIT` | `4` | `kindi/chunk.py:496` (+1 more) |
 | `KINDI_CHUNK_TILE` | (empty) | `kindi/chunk.py:244` (+3 more) |
 | `KINDI_CHUNK_TS` | `64` | `kindi/chunk.py:510` |
-| `KINDI_CHUNK_XQ_REUSE` | `0` | `kindi/chunk1.py:152` |
+| `KINDI_CHUNK_XQ_REUSE` | `0` | `kindi/chunk1.py:175` |
 | `KINDI_CKPT_PINNED` | `"1" if _WDDM else "0"` | `kindi/cache.py:41` |
 | `KINDI_CKPT_STREAM` | (empty) | `kindi/cache.py:62` |
 | `KINDI_CKPT_VRAM` | `0` | `kindi/spec.py:576` |

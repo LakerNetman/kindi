@@ -17,8 +17,11 @@ WRAP1 = ("k_rmsfold", "k_smfold", "k_fwht_hi", "k_rmsw", "k_rmsw_s", "k_rope", "
 OWN1 = ("k_mm_g4", "k_mm_g4s", "k_mm_g4k", "k_gdn_conv_T", "k_gdn_delta_T", "k_att_flash16_T", "k_att_flash16k_T", "k_att_merge_T", "k_sumsplits")
 
 
+MMA_KERNELS = ("k_mm_g4_mma", "k_q8x_T2", "k_att_mma_T", "k_gdn_delta4_T", "k_gdn_deltap_T", "k_gdn_delta4w_T")
+
+
 class Chunk1Kernels(object):
-    def __init__(self, mma_default="1", q32_default="0"):
+    def __init__(self, mma_default="1", q32_default="0", log=print):
         base = open(os.path.join(_c.HERE, "kindi.cu"), encoding="utf-8").read()
         wr, self.nptr = _c._wrappers(base, WRAP1)
         own = open(os.path.join(_c.HERE, "chunk.cu"), encoding="utf-8").read()
@@ -28,9 +31,6 @@ class Chunk1Kernels(object):
         # =1: on; unset: mma_default (see reserve)
         self.mma = (major >= 8 and not cp.cuda.runtime.is_hip
                     and os.environ.get("KINDI_CHUNK_MMA", mma_default) not in ("0", ""))
-        mma = open(os.path.join(_c.HERE, "chunk1mma.cu"), encoding="utf-8").read() if self.mma else ""
-        if self.mma and os.environ.get("KINDI_CHUNK_ATTN_MMA", "1") != "0":
-            mma += "\n" + open(os.path.join(_c.HERE, "chunk1att.cu"), encoding="utf-8").read()
         # the embedding rows of T tokens in one launch (1.0 R1): k_deq_emb3's text with the row from rows[blockIdx.y]
         # and the output row blockIdx.y (the same arithmetic; the per-token launches cost ~45 us a token from Python)
         prm, body = _c._kernel_text(base, "k_deq_emb3")
@@ -38,8 +38,31 @@ class Chunk1Kernels(object):
         if "int row, int C, int HB" in prm:
             emb = ('extern "C" __global__ void k_deq_emb3_T(' + prm.replace("int row,", "const int* __restrict__ rows, int ldh,") +
                    "){\n  const int row = rows[blockIdx.y]; h += (long long)blockIdx.y * ldh;\n" + body[1:])
+        src = base + "\n" + wr + "\n" + own + "\n" + own1
+        try:
+            self._load(src, emb, q32_default)
+        except Exception as e:  # noqa: BLE001
+            # chunk1mma.cu's mma.sync needs sm_80 PTX. NVRTC 10.2 (the container's CuPy path) has no sm_80 target and
+            # builds compute_75, which the driver's JIT rejects at module load: CUDA_ERROR_INVALID_PTX on an RTX 3050
+            # Laptop and an RTX A1000 (#113). Then the module without the int8 kernels: the fp32 chunk GEMM, as with
+            # KINDI_CHUNK_MMA=0 (the same fallback as KINDI_G4Q in engine.py)
+            if not self.mma:
+                raise
+            log("KINDI_CHUNK_MMA: the int8 prompt kernels do not load on this card and driver (%s: %s); using the fp32 "
+                "prompt kernels" % (type(e).__name__, str(e).splitlines()[0][:120] if str(e) else ""))
+            self.mma = False
+            for k in MMA_KERNELS + ("k_deq_emb3_T", "q32"):
+                self.__dict__.pop(k, None)
+            self._load(src, emb, q32_default)
+
+    def _load(self, src, emb, q32_default):
+        """compile the module (with chunk1mma.cu and chunk1att.cu when self.mma) and take its kernels. The first
+        get_function loads the module: a module the driver rejects fails there."""
+        mma = open(os.path.join(_c.HERE, "chunk1mma.cu"), encoding="utf-8").read() if self.mma else ""
+        if self.mma and os.environ.get("KINDI_CHUNK_ATTN_MMA", "1") != "0":
+            mma += "\n" + open(os.path.join(_c.HERE, "chunk1att.cu"), encoding="utf-8").read()
         mma = mma + "\n" + emb
-        mod = cp.RawModule(code=base + "\n" + wr + "\n" + own + "\n" + own1 + "\n" + mma)
+        mod = cp.RawModule(code=src + "\n" + mma)
         self.k_deq_emb3_T = mod.get_function("k_deq_emb3_T") if "k_deq_emb3_T(" in emb else None
         if self.mma:
             self.k_mm_g4_mma = mod.get_function("k_mm_g4_mma")
@@ -89,7 +112,7 @@ def reserve(eng):
     # scales its int8 prompt path missed the 3,014-token verify row on an RTX 3090 (token 10: llama.cpp gap 0.026,
     # Kindi 0.0224) and passed on a 3080, where only the SM count (the GEMM split order) differs. KINDI_CHUNK_Q32=0:
     # 128-column scales; KINDI_CHUNK_MMA=0: the fp32 chunk GEMM. The 4B and 9B keep 128-column scales.
-    eng.ck = Chunk1Kernels(q32_default="1" if D <= 2048 else "0")
+    eng.ck = Chunk1Kernels(q32_default="1" if D <= 2048 else "0", log=getattr(eng, "log", print))
     if eng.ck.mma:                            # int8 activations of one GEMM input: 4 int8 a word, a scale a group
         c["XQ"] = cp.zeros(T * work // 4, dtype=cp.uint32)
         c["XS"] = z(T * work // 32)                    # per 32 columns with Q32 (the 2B's default), else per 128
